@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HomeGuard — Login</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #0d1117; --surface: #161b22; --border: #30363d;
+      --accent: #58a6ff; --red: #f85149; --text: #c9d1d9; --text-muted: #8b949e;
+    }
+    body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif;
+           display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+            padding: 40px; width: 360px; }
+    .logo { font-size: 22px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
+    .sub  { color: var(--text-muted); font-size: 13px; margin-bottom: 28px; }
+    label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
+    input[type=password] {
+      width: 100%; padding: 10px 14px; background: #0d1117; border: 1px solid var(--border);
+      border-radius: 6px; color: var(--text); font-size: 14px; outline: none;
+    }
+    input[type=password]:focus { border-color: var(--accent); }
+    button { width: 100%; margin-top: 18px; padding: 11px; background: var(--accent);
+             border: none; border-radius: 6px; color: #0d1117; font-weight: 700;
+             font-size: 14px; cursor: pointer; }
+    button:hover { opacity: 0.9; }
+    .error { color: var(--red); font-size: 12px; margin-top: 12px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">🛡 HomeGuard</div>
+    <div class="sub">Network Threat Detection System</div>
+    <form method="POST" action="/login">
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password" autofocus placeholder="Enter password" />
+      <button type="submit">Sign In</button>
+    </form>
+    <script>
+      if (location.search.includes('error=1')) {
+        const err = document.createElement('p');
+        err.className = 'error';
+        err.textContent = 'Invalid password. Please try again.';
+        document.querySelector('form').appendChild(err);
+      }
+    </script>
+  </div>
+</body>
+</html>

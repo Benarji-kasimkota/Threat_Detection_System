@@ -1,0 +1,107 @@
+network:
+  interface: "eth0"          # Set to your network interface (e.g., eth0, wlan0, en0)
+  capture_filter: ""         # BPF filter string, empty = capture all
+  packet_buffer_size: 1000   # Max packets to buffer before processing
+  simulate: true             # Set to false when running as root with CAP_NET_RAW
+
+threat_detection:
+  malicious_ip_list: "data/malicious_ips.txt"
+  threat_score_alert_threshold: 70    # Score 0-100; above this triggers alert
+  threat_score_high_severity: 85      # Score above this = email + webhook alert
+  isolation_forest_contamination: 0.05
+  isolation_forest_n_estimators: 100
+  retrain_every_n_packets: 1000       # Periodically retrain ML model
+
+alert_dedup:
+  enabled: true
+  cooldown_seconds: 60        # Same src->dst->type won't re-alert within this window
+
+behavioral:
+  port_scan_threshold: 15     # Unique destination ports within window = port scan
+  port_scan_window: 30        # seconds
+  brute_force_threshold: 20   # Connections to auth port within window = brute force
+  brute_force_window: 60      # seconds
+  brute_force_ports: [22, 3389, 21, 23, 25, 110, 143]
+  ddos_threshold: 200         # Packets from single IP within window = DDoS indicator
+  ddos_window: 10             # seconds
+  beacon_min_intervals: 5     # Min regular intervals to flag as beaconing
+
+dpi:
+  enabled: true
+  dns_tunnel_query_length: 50         # DNS label longer than this = tunneling suspect
+  dns_entropy_threshold: 3.5          # Shannon entropy above this = encoded data
+  exfil_port_whitelist: [80, 443, 8080, 8443]
+  exfil_size_threshold: 5000          # Bytes; large packet on non-web port
+
+geoip:
+  enabled: true
+  db_path: "data/GeoLite2-City.mmdb"  # Download free DB from maxmind.com
+
+blocklist:
+  auto_update: true
+  refresh_interval_seconds: 3600      # Re-fetch feeds every hour
+
+device_tracking:
+  enabled: true
+  refresh_interval: 30                # ARP table refresh in seconds
+
+virustotal:
+  api_key: "YOUR_VIRUSTOTAL_API_KEY"  # Replace with your VirusTotal API key
+  cache_ttl_seconds: 3600
+  enabled: false
+
+urlhaus:
+  feed_url: "https://urlhaus-api.abuse.ch/v1/urls/recent/"
+  cache_ttl_seconds: 1800
+
+email:
+  enabled: false
+  smtp_host: "smtp.gmail.com"
+  smtp_port: 587
+  sender: "your-email@gmail.com"
+  password: "your-app-password"
+  recipient: "admin@example.com"
+  subject_prefix: "[HomeGuard ALERT]"
+
+webhooks:
+  enabled: false
+  endpoints:
+    - name: "slack"
+      url: "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK"
+      type: "slack"
+      min_severity: "HIGH"
+    - name: "discord"
+      url: "https://discord.com/api/webhooks/YOUR/DISCORD/WEBHOOK"
+      type: "discord"
+      min_severity: "MEDIUM"
+
+notifications:
+  desktop_enabled: true
+
+auth:
+  enabled: false
+  # Generate hash: python -c "from passlib.hash import bcrypt; print(bcrypt.hash('yourpassword'))"
+  password_hash: ""
+  session_secret: "change-this-to-a-random-secret-key"
+  session_ttl_hours: 24
+
+database:
+  path: "logs.db"
+  max_log_age_days: 30
+
+pcap:
+  export_dir: "data/pcap_exports"
+
+dashboard:
+  host: "0.0.0.0"
+  port: 8000
+  max_alerts_returned: 50
+  live_traffic_window_seconds: 60
+
+logging:
+  level: "INFO"
+  log_file: "homeguard.log"
+  max_bytes: 10485760
+  backup_count: 3
+
+custom_rules_file: "rules.yaml"

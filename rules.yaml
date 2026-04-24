@@ -1,0 +1,71 @@
+# HomeGuard Custom Detection Rules
+# Add your own rules here. No Python required.
+#
+# Fields available: src_ip, dst_ip, dst_port, protocol, pkt_size, dns_query, timestamp
+# Operators: ==, !=, >, >=, <, <=, in, not_in
+# Logic: AND (default), OR
+
+rules:
+  - name: "Telnet access attempt"
+    conditions:
+      - {field: dst_port, op: "==", value: 23}
+    score: 70
+    type: TELNET_ACCESS
+    enabled: true
+
+  - name: "RDP exposure"
+    conditions:
+      - {field: dst_port, op: "==", value: 3389}
+      - {field: protocol, op: "==", value: "TCP"}
+    logic: AND
+    score: 65
+    type: RDP_EXPOSURE
+    enabled: true
+
+  - name: "SMB lateral movement"
+    conditions:
+      - {field: dst_port, op: "in", value: [445, 139]}
+      - {field: protocol, op: "==", value: "TCP"}
+    logic: AND
+    score: 72
+    type: SMB_LATERAL_MOVEMENT
+    enabled: true
+
+  - name: "Metasploit default port"
+    conditions:
+      - {field: dst_port, op: "==", value: 4444}
+    score: 90
+    type: METASPLOIT_INDICATOR
+    enabled: true
+
+  - name: "IRC botnet port"
+    conditions:
+      - {field: dst_port, op: "in", value: [6667, 6668, 6669]}
+    score: 80
+    type: IRC_BOTNET_PORT
+    enabled: true
+
+  - name: "NTP amplification port"
+    conditions:
+      - {field: dst_port, op: "==", value: 123}
+      - {field: pkt_size, op: ">", value: 468}
+    logic: AND
+    score: 60
+    type: NTP_AMPLIFICATION
+    enabled: true
+
+  - name: "Very large ICMP (ping flood)"
+    conditions:
+      - {field: protocol, op: "==", value: "ICMP"}
+      - {field: pkt_size, op: ">", value: 1000}
+    logic: AND
+    score: 55
+    type: ICMP_FLOOD
+    enabled: true
+
+  - name: "Database port exposure"
+    conditions:
+      - {field: dst_port, op: "in", value: [3306, 5432, 1433, 27017, 6379]}
+    score: 68
+    type: DATABASE_PORT_EXPOSED
+    enabled: true

@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HomeGuard — Network Threat Detection</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #0d1117; --surface: #161b22; --surface2: #21262d; --border: #30363d;
+      --accent: #58a6ff; --green: #3fb950; --yellow: #d29922;
+      --red: #f85149; --orange: #e3b341; --text: #c9d1d9; --text-muted: #8b949e;
+      --radius: 8px;
+    }
+    html, body { height: 100%; background: var(--bg); color: var(--text);
+                 font-family: 'Segoe UI', system-ui, sans-serif; font-size: 14px; }
+
+    /* ── Header ── */
+    header {
+      display: flex; align-items: center; gap: 12px; padding: 14px 24px;
+      background: var(--surface); border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 100;
+    }
+    header .logo { font-size: 20px; font-weight: 700; color: var(--accent); }
+    header .subtitle { color: var(--text-muted); font-size: 12px; }
+    header .spacer { flex: 1; }
+    #status-pill {
+      display: flex; align-items: center; gap: 6px; padding: 4px 12px;
+      border-radius: 20px; background: var(--surface2); border: 1px solid var(--border);
+      font-size: 12px; font-weight: 600;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); }
+    .dot.active { background: var(--green); animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+    .header-actions { display: flex; gap: 8px; align-items: center; }
+    .btn-sm {
+      padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--surface2); color: var(--text-muted); font-size: 11px;
+      cursor: pointer; text-decoration: none;
+    }
+    .btn-sm:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* ── Nav tabs ── */
+    .tab-nav {
+      display: flex; gap: 4px; padding: 12px 24px 0;
+      border-bottom: 1px solid var(--border); background: var(--surface);
+    }
+    .tab-btn {
+      padding: 8px 16px; border-radius: 6px 6px 0 0; border: 1px solid transparent;
+      background: transparent; color: var(--text-muted); cursor: pointer; font-size: 13px;
+      border-bottom: none; position: relative; bottom: -1px;
+    }
+    .tab-btn.active {
+      background: var(--bg); border-color: var(--border); color: var(--text);
+      border-bottom-color: var(--bg);
+    }
+    .tab-btn:hover:not(.active) { color: var(--text); }
+
+    /* ── Main ── */
+    main { max-width: 1400px; margin: 0 auto; padding: 24px; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* ── Stat cards ── */
+    .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; }
+    .stat-card .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--text-muted); margin-bottom: 8px; }
+    .stat-card .value { font-size: 26px; font-weight: 700; color: var(--accent); }
+    .stat-card .sub   { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
+
+    /* ── Panels ── */
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; margin-bottom: 16px; }
+    .panel-header { display: flex; align-items: center; justify-content: space-between;
+                    padding: 12px 16px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 13px; }
+    .panel-header .badge { font-size: 11px; padding: 2px 8px; border-radius: 12px; background: var(--surface2); color: var(--text-muted); }
+    .panel-body { padding: 16px; }
+
+    /* ── Charts ── */
+    #trafficChart { max-height: 220px; }
+    #breakdownChart { max-height: 200px; }
+    #historyChart { max-height: 260px; }
+
+    /* ── Alert feed ── */
+    #alert-feed { max-height: 380px; overflow-y: auto; }
+    .alert-item { display: flex; align-items: flex-start; gap: 10px; padding: 10px 16px;
+                  border-bottom: 1px solid var(--border); animation: slideIn 0.3s ease; }
+    @keyframes slideIn { from { opacity:0; transform:translateY(-6px); } to { opacity:1; transform:translateY(0); } }
+    .alert-item:last-child { border-bottom: none; }
+    .sev-badge { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px; white-space: nowrap; margin-top: 2px; }
+    .sev-HIGH   { background: #f851491a; color: var(--red);    border: 1px solid #f8514944; }
+    .sev-MEDIUM { background: #e3b3411a; color: var(--orange); border: 1px solid #e3b34144; }
+    .sev-LOW    { background: #3fb9501a; color: var(--green);  border: 1px solid #3fb95044; }
+    .alert-meta { flex: 1; min-width: 0; }
+    .alert-type { font-weight: 600; font-size: 13px; }
+    .alert-detail { font-size: 11px; color: var(--text-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .alert-geo { font-size: 10px; color: var(--accent); margin-top: 2px; }
+    .score-bar { height: 4px; border-radius: 2px; background: var(--surface2); overflow: hidden; margin-top: 6px; }
+    .score-bar-fill { height: 100%; border-radius: 2px; }
+
+    /* ── Tables ── */
+    .data-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .data-table th { text-align: left; padding: 8px 12px; color: var(--text-muted);
+                     border-bottom: 1px solid var(--border); font-weight: 600;
+                     text-transform: uppercase; font-size: 10px; letter-spacing: 0.6px; }
+    .data-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+    .data-table tr:last-child td { border-bottom: none; }
+    .data-table tr:hover td { background: var(--surface2); }
+    .chip { display: inline-block; padding: 1px 7px; border-radius: 10px; font-weight: 700; font-size: 11px; }
+    code { background: var(--surface2); padding: 1px 6px; border-radius: 4px; font-size: 11px; }
+
+    /* ── PCAP controls ── */
+    .pcap-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 16px; }
+    .pcap-row input[type=datetime-local] {
+      padding: 6px 10px; background: var(--surface2); border: 1px solid var(--border);
+      border-radius: 6px; color: var(--text); font-size: 12px;
+    }
+    .btn { padding: 7px 14px; border-radius: 6px; border: 1px solid var(--border);
+           background: var(--surface2); color: var(--text); font-size: 12px; cursor: pointer; }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #0d1117; font-weight: 600; }
+    .btn-primary:hover { opacity: 0.9; color: #0d1117; }
+
+    /* ── Blocklist status ── */
+    .info-row { display: flex; gap: 24px; padding: 16px; flex-wrap: wrap; }
+    .info-item .k { font-size: 11px; color: var(--text-muted); text-transform: uppercase; }
+    .info-item .v { font-size: 15px; font-weight: 600; color: var(--accent); margin-top: 2px; }
+
+    /* ── Empty states ── */
+    .empty { padding: 32px; text-align: center; color: var(--text-muted); font-size: 13px; }
+
+    /* ── History range ── */
+    .range-bar { display: flex; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center; }
+    .range-bar label { font-size: 11px; color: var(--text-muted); }
+    .range-btn { padding: 4px 10px; border-radius: 4px; border: 1px solid var(--border);
+                 background: transparent; color: var(--text-muted); font-size: 11px; cursor: pointer; }
+    .range-btn.active, .range-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    footer { text-align: center; padding: 20px; color: var(--text-muted); font-size: 11px; border-top: 1px solid var(--border); margin-top: 8px; }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div>
+    <div class="logo">🛡 HomeGuard</div>
+    <div class="subtitle">Network Threat Detection System</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="header-actions">
+    <span id="ml-badge" style="font-size:11px;color:var(--text-muted);padding:4px 8px;background:var(--surface2);border-radius:4px;border:1px solid var(--border);">ML: warming up</span>
+    <span id="bl-badge"  style="font-size:11px;color:var(--text-muted);padding:4px 8px;background:var(--surface2);border-radius:4px;border:1px solid var(--border);">Blocklist: loading</span>
+  </div>
+  <div id="status-pill" style="margin-left:8px;">
+    <div class="dot" id="status-dot"></div>
+    <span id="status-text">Connecting…</span>
+  </div>
+</header>
+
+<nav class="tab-nav">
+  <button class="tab-btn active" onclick="showTab('live')">Live Monitor</button>
+  <button class="tab-btn" onclick="showTab('devices')">Devices</button>
+  <button class="tab-btn" onclick="showTab('history')">History</button>
+  <button class="tab-btn" onclick="showTab('behavioral')">Behavioral</button>
+  <button class="tab-btn" onclick="showTab('pcap')">PCAP</button>
+  <button class="tab-btn" onclick="showTab('rules')">Rules &amp; Config</button>
+</nav>
+
+<main>
+
+<!-- ══════════════════════════════════════════════════════════════
+     TAB: LIVE MONITOR
+══════════════════════════════════════════════════════════════ -->
+<div id="tab-live" class="tab-panel active">
+
+  <div class="stat-grid">
+    <div class="stat-card">
+      <div class="label">Status</div>
+      <div class="value" id="stat-status" style="font-size:15px;margin-top:4px;">—</div>
+      <div class="sub">Packet capture engine</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Packets Analyzed</div>
+      <div class="value" id="stat-packets">0</div>
+      <div class="sub">Total since startup</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Packets / min</div>
+      <div class="value" id="stat-ppm">0</div>
+      <div class="sub">Last 60 seconds</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Threats Today</div>
+      <div class="value" id="stat-threats" style="color:var(--red);">0</div>
+      <div class="sub">Unique alerts (deduped)</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Avg Packet Size</div>
+      <div class="value" id="stat-pkt-size">0</div>
+      <div class="sub">Bytes (last minute)</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Blocklist IPs</div>
+      <div class="value" id="stat-bl">0</div>
+      <div class="sub">Including live feeds</div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="panel">
+      <div class="panel-header">Live Network Traffic <span class="badge" id="ppm-badge">0 pkt/s</span></div>
+      <div class="panel-body"><canvas id="trafficChart"></canvas></div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">Real-Time Alert Feed <span class="badge" id="alert-count-badge">0 alerts</span></div>
+      <div id="alert-feed">
+        <div class="empty" id="alert-empty">No alerts yet — system is monitoring…</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="panel">
+      <div class="panel-header">Top Threatening Sources <span class="badge" id="threat-count-badge">0 entries</span></div>
+      <div class="panel-body" style="padding:0;">
+        <table class="data-table">
+          <thead><tr>
+            <th>#</th><th>Source IP</th><th>Destination</th>
+            <th>Threat Type</th><th>Count</th><th>Max Score</th>
+          </tr></thead>
+          <tbody id="threats-tbody"><tr><td colspan="6" class="empty">No threats yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">Threat Type Breakdown</div>
+      <div class="panel-body"><canvas id="breakdownChart"></canvas></div>
+    </div>
+  </div>
+
+</div><!-- /tab-live -->
+
+<!-- ══════════════════════════════════════════════════════════════
+     TAB: DEVICES
+══════════════════════════════════════════════════════════════ -->
+<div id="tab-devices" class="tab-panel">
+  <div class="panel">
+    <div class="panel-header">Network Devices <span class="badge" id="device-count-badge">0 devices</span></div>
+    <div class="panel-body" style="padding:0;">
+      <table class="data-table">
+        <thead><tr>
+          <th>IP Address</th><th>MAC Address</th><th>Packets</th>
+          <th>Data Transferred</th><th>Alerts</th><th>Last Seen</th>
+        </tr></thead>
+        <tbody id="devices-tbody"><tr><td colspan="6" class="empty">No devices tracked yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════
+     TAB: HISTORY
+══════════════════════════════════════════════════════════════ -->
+<div id="tab-history" class="tab-panel">
+  <div class="panel">
+    <div class="panel-header">Historical Alert Timeline</div>
+    <div class="range-bar">
+      <label>Range:</label>
+      <button class="range-btn active" onclick="loadHistory(1)">1h</button>
+      <button class="range-btn" onclick="loadHistory(6)">6h</button>
+      <button class="range-btn" onclick="loadHistory(24)">24h</button>
+      <button class="range-btn" onclick="loadHistory(168)">7d</button>
+      <button class="range-btn" onclick="loadHistory(720)">30d</button>
+    </div>
+    <div class="panel-body"><canvas id="historyChart"></canvas></div>
+  </div>
+  <div class="panel">
+    <div class="panel-header">Alert Log <span class="badge" id="history-count-badge">0 alerts</span></div>
+    <div style="max-height:400px;overflow-y:auto;">
+      <table class="data-table">
+        <thead><tr>
+          <th>Time</th><th>Severity</th><th>Type</th>
+          <th>Source</th><th>Destination</th><th>Country</th><th>Score</th>
+        </tr></thead>
+        <tbody id="history-tbody"><tr><td colspan="7" class="empty">Select a range above.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════
+     TAB: BEHAVIORAL
+══════════════════════════════════════════════════════════════ -->
+<div id="tab-behavioral" class="tab-panel">
+  <div class="panel">
+    <div class="panel-header">Per-IP Behavioral Profiles <span class="badge" id="beh-count-badge">0 IPs tracked</span></div>
+    <div class="panel-body" style="padding:0;">
+      <table class="data-table">
+        <thead><tr>
+          <th>Source IP</th><th>Packets</th><th>Data (KB)</th>
+          <th>Unique Ports</th><th>Unique Destinations</th><th>Last Seen</th>
+        </tr></thead>
+        <tbody id="beh-tbody"><tr><td colspan="6" class="empty">No behavioral data yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════
+     TAB: PCAP
+══════════════════════════════════════════════════════════════ -->
+<div id="tab-pcap" class="tab-panel">
+  <div class="grid-2">
+    <div class="panel">
+      <div class="panel-header">Export PCAP</div>
+      <div class="panel-body">
+        <p style="color:var(--text-muted);font-size:12px;margin-bottom:16px;">
+          Download a .pcap file of packets captured in a time window. Open in Wireshark for forensic analysis.
+        </p>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div>
+            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">From</label>
+            <input type="datetime-local" id="pcap-from" style="width:100%;" />
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">To</label>
+            <input type="datetime-local" id="pcap-to" style="width:100%;" />
+          </div>
+          <button class="btn btn-primary" onclick="exportPcap()">Download PCAP</button>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">Import PCAP</div>
+      <div class="panel-body">
+        <p style="color:var(--text-muted);font-size:12px;margin-bottom:16px;">
+          Upload a .pcap file (e.g. from Wireshark) to analyse it through the HomeGuard threat engine.
+        </p>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <input type="file" id="pcap-file" accept=".pcap,.pcapng"
+                 style="color:var(--text);font-size:12px;padding:8px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;" />
+          <button class="btn btn-primary" onclick="importPcap()">Analyse File</button>
+          <div id="pcap-result" style="font-size:12px;color:var(--text-muted);"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════
+     TAB: RULES & CONFIG
+══════════════════════════════════════════════════════════════ -->
+<div id="tab-rules" class="tab-panel">
+  <div class="panel">
+    <div class="panel-header">System Status</div>
+    <div class="info-row" id="sysinfo-row">
+      <div class="info-item"><div class="k">GeoIP</div><div class="v" id="info-geoip">—</div></div>
+      <div class="info-item"><div class="k">ML Model</div><div class="v" id="info-ml">—</div></div>
+      <div class="info-item"><div class="k">Blocklist IPs</div><div class="v" id="info-bl-ips">—</div></div>
+      <div class="info-item"><div class="k">Blocklist Domains</div><div class="v" id="info-bl-domains">—</div></div>
+      <div class="info-item"><div class="k">Last Feed Update</div><div class="v" id="info-bl-update">—</div></div>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="panel-header">Active Custom Rules</div>
+    <div class="panel-body">
+      <p style="color:var(--text-muted);font-size:12px;line-height:1.6;">
+        Custom rules are defined in <code>rules.yaml</code> at the project root. Edit the file to add, modify, or disable rules.
+        The engine reloads rules on startup.<br><br>
+        <strong>Current rule file:</strong> <code>rules.yaml</code><br>
+        <strong>Format:</strong> conditions on packet fields (src_ip, dst_ip, dst_port, protocol, pkt_size, dns_query) with AND/OR logic.
+      </p>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="panel-header">Enable Webhooks (Slack / Discord / Teams)</div>
+    <div class="panel-body">
+      <p style="color:var(--text-muted);font-size:12px;line-height:1.7;">
+        Set <code>webhooks.enabled: true</code> in <code>config.yaml</code> and add your endpoint URLs under <code>webhooks.endpoints</code>.
+        Supported types: <code>slack</code>, <code>discord</code>, <code>teams</code>, <code>generic</code>.
+        Each endpoint can have a <code>min_severity</code> (LOW / MEDIUM / HIGH).
+      </p>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="panel-header">Enable GeoIP</div>
+    <div class="panel-body">
+      <p style="color:var(--text-muted);font-size:12px;line-height:1.7;">
+        1. Register free at <a href="https://dev.maxmind.com/geoip/geolite2-free-geolocation-data" target="_blank">maxmind.com</a><br>
+        2. Download <code>GeoLite2-City.mmdb</code><br>
+        3. Place it at <code>data/GeoLite2-City.mmdb</code><br>
+        4. Restart HomeGuard — country and city will appear on alerts automatically.
+      </p>
+    </div>
+  </div>
+</div><!-- /tab-rules -->
+
+</main>
+<footer>HomeGuard v2.0 · Real-time network monitoring · Data refreshed via WebSocket</footer>
+
+<script>
+// ── Utilities ──────────────────────────────────────────────────────────────
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleTimeString();
+}
+function fmtDateTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleString();
+}
+function fmtBytes(b) {
+  if (b >= 1048576) return (b/1048576).toFixed(1) + ' MB';
+  if (b >= 1024)    return (b/1024).toFixed(1) + ' KB';
+  return b + ' B';
+}
+function scoreColor(s) {
+  if (s >= 85) return 'var(--red)';
+  if (s >= 70) return 'var(--orange)';
+  if (s >= 40) return 'var(--yellow)';
+  return 'var(--green)';
+}
+function el(id) { return document.getElementById(id); }
+
+// ── Tabs ───────────────────────────────────────────────────────────────────
+
+function showTab(name) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  el('tab-' + name).classList.add('active');
+  event.target.classList.add('active');
+  if (name === 'devices')   refreshDevices();
+  if (name === 'behavioral') refreshBehavioral();
+  if (name === 'history')   loadHistory(1);
+}
+
+// ── Traffic chart ──────────────────────────────────────────────────────────
+
+const MAX_CHART_POINTS = 30;
+const chartLabels = Array(MAX_CHART_POINTS).fill('');
+const chartData   = Array(MAX_CHART_POINTS).fill(0);
+
+const trafficChart = new Chart(el('trafficChart').getContext('2d'), {
+  type: 'line',
+  data: {
+    labels: chartLabels,
+    datasets: [{ label: 'Packets/min', data: chartData, borderColor: '#58a6ff',
+                 backgroundColor: 'rgba(88,166,255,0.08)', borderWidth: 2,
+                 pointRadius: 0, tension: 0.4, fill: true }]
+  },
+  options: {
+    animation: false, responsive: true, maintainAspectRatio: true,
+    scales: {
+      x: { display: false },
+      y: { beginAtZero: true, grid: { color: '#30363d' }, ticks: { color: '#8b949e', font: { size: 11 } } }
+    },
+    plugins: { legend: { display: false } }
+  }
+});
+
+function pushChartPoint(ppm) {
+  chartLabels.push(''); chartLabels.shift();
+  chartData.push(ppm); chartData.shift();
+  trafficChart.update('none');
+}
+
+// ── Breakdown donut chart ──────────────────────────────────────────────────
+
+const breakdownChart = new Chart(el('breakdownChart').getContext('2d'), {
+  type: 'doughnut',
+  data: { labels: [], datasets: [{ data: [], backgroundColor: [
+    '#f85149','#e3b341','#58a6ff','#3fb950','#d29922','#bc8cff','#ff7b72',
+  ], borderWidth: 0 }] },
+  options: {
+    animation: false, responsive: true, maintainAspectRatio: true,
+    plugins: { legend: { position: 'right', labels: { color: '#c9d1d9', font: { size: 11 }, boxWidth: 12 } } }
+  }
+});
+
+function updateBreakdown(breakdown) {
+  breakdownChart.data.labels = breakdown.map(b => b.threat_type);
+  breakdownChart.data.datasets[0].data = breakdown.map(b => b.count);
+  breakdownChart.update('none');
+}
+
+// ── Alert feed ─────────────────────────────────────────────────────────────
+
+let alertCount = 0;
+const MAX_FEED = 50;
+
+function renderAlert(alert) {
+  const empty = el('alert-empty');
+  if (empty) empty.remove();
+
+  alertCount++;
+  el('alert-count-badge').textContent = alertCount + ' alert' + (alertCount !== 1 ? 's' : '');
+
+  const sev   = alert.severity || 'MEDIUM';
+  const score = parseFloat(alert.score || 0);
+  const fill  = scoreColor(score);
+  const geo   = alert.geo_country ? `🌍 ${alert.geo_city ? alert.geo_city + ', ' : ''}${alert.geo_country}` : '';
+
+  const item = document.createElement('div');
+  item.className = 'alert-item';
+  item.innerHTML = `
+    <div class="sev-badge sev-${sev}">${sev}</div>
+    <div class="alert-meta">
+      <div class="alert-type">${alert.threat_type || 'UNKNOWN'}</div>
+      <div class="alert-detail">${alert.src_ip || '?'} → ${alert.dst_ip || '?'}</div>
+      ${geo ? `<div class="alert-geo">${geo}</div>` : ''}
+    </div>
+    <div style="text-align:right;min-width:60px;">
+      <div style="font-size:10px;color:var(--text-muted);">${fmtTime(alert.timestamp)}</div>
+      <div style="font-weight:700;color:${fill};font-size:13px;">${score.toFixed(1)}</div>
+      <div class="score-bar"><div class="score-bar-fill" style="width:${score}%;background:${fill};"></div></div>
+    </div>`;
+
+  const feed = el('alert-feed');
+  feed.insertBefore(item, feed.firstChild);
+  while (feed.children.length > MAX_FEED) feed.removeChild(feed.lastChild);
+}
+
+// ── Threats table ──────────────────────────────────────────────────────────
+
+function renderThreats(threats) {
+  el('threat-count-badge').textContent = threats.length + ' entries';
+  const tbody = el('threats-tbody');
+  tbody.innerHTML = '';
+  if (!threats.length) { tbody.innerHTML = '<tr><td colspan="6" class="empty">No threats yet.</td></tr>'; return; }
+  threats.forEach((t, i) => {
+    const score = parseFloat(t.max_score || 0);
+    const c = scoreColor(score);
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td style="color:var(--text-muted);">${i+1}</td>
+      <td>${t.src_ip||'—'}</td>
+      <td>${t.dst_ip||'—'}</td>
+      <td><code>${t.threat_type||'—'}</code></td>
+      <td style="font-weight:600;">${t.count}</td>
+      <td><span class="chip" style="background:${c}22;color:${c};border:1px solid ${c}44;">${score.toFixed(1)}</span></td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+// ── Stats update ───────────────────────────────────────────────────────────
+
+let lastPpm = 0;
+
+function updateStats(stats) {
+  const active = stats.scanning_active;
+  el('status-dot').className  = 'dot ' + (active ? 'active' : '');
+  el('status-text').textContent = active ? 'Scanning Active' : 'Idle';
+  el('stat-status').textContent = active ? '● Active' : '○ Idle';
+  el('stat-status').style.color = active ? 'var(--green)' : 'var(--text-muted)';
+
+  el('stat-packets').textContent  = (stats.total_packets||0).toLocaleString();
+  el('stat-threats').textContent  = (stats.threats_today||0).toLocaleString();
+  el('stat-pkt-size').textContent = Math.round(stats.avg_pkt_size||0);
+
+  const ppm = stats.packets_last_minute || 0;
+  el('stat-ppm').textContent = ppm.toLocaleString();
+  el('ppm-badge').textContent = (ppm/60).toFixed(1) + ' pkt/s';
+
+  const bl = stats.blocklist_stats || {};
+  el('stat-bl').textContent = (bl.total_ips||0).toLocaleString();
+  el('bl-badge').textContent = 'Blocklist: ' + (bl.total_ips||0).toLocaleString() + ' IPs';
+
+  el('ml-badge').textContent = stats.model_trained ? 'ML: active' : 'ML: warming up';
+  el('ml-badge').style.color = stats.model_trained ? 'var(--green)' : 'var(--text-muted)';
+
+  // Rules tab info
+  el('info-geoip').textContent    = stats.geoip_available ? '✓ Active' : '✗ No DB';
+  el('info-geoip').style.color    = stats.geoip_available ? 'var(--green)' : 'var(--red)';
+  el('info-ml').textContent       = stats.model_trained ? '✓ Trained' : 'Warming up…';
+  el('info-ml').style.color       = stats.model_trained ? 'var(--green)' : 'var(--orange)';
+  el('info-bl-ips').textContent      = (bl.total_ips||0).toLocaleString();
+  el('info-bl-domains').textContent  = (bl.total_domains||0).toLocaleString();
+  el('info-bl-update').textContent   = bl.last_update ? fmtDateTime(bl.last_update) : 'Pending…';
+
+  if (ppm !== lastPpm) { pushChartPoint(ppm); lastPpm = ppm; }
+}
+
+// ── Devices tab ────────────────────────────────────────────────────────────
+
+async function refreshDevices() {
+  try {
+    const r = await fetch('/devices');
+    const j = await r.json();
+    const devices = j.devices || [];
+    el('device-count-badge').textContent = devices.length + ' device' + (devices.length !== 1 ? 's' : '');
+    const tbody = el('devices-tbody');
+    tbody.innerHTML = '';
+    if (!devices.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">No devices tracked yet. Traffic must be observed first.</td></tr>';
+      return;
+    }
+    devices.forEach(d => {
+      const tr = document.createElement('tr');
+      const alertColor = d.alerts > 0 ? 'var(--red)' : 'var(--text-muted)';
+      tr.innerHTML = `
+        <td style="font-weight:600;">${d.ip}</td>
+        <td style="color:var(--text-muted);font-family:monospace;">${d.mac||'—'}</td>
+        <td>${d.packets.toLocaleString()}</td>
+        <td>${fmtBytes(d.bytes)}</td>
+        <td style="color:${alertColor};font-weight:600;">${d.alerts}</td>
+        <td style="color:var(--text-muted);">${fmtDateTime(d.last_seen)}</td>`;
+      tbody.appendChild(tr);
+    });
+  } catch(e) { console.error(e); }
+}
+
+// ── History tab ────────────────────────────────────────────────────────────
+
+let historyChart = null;
+
+function initHistoryChart() {
+  if (historyChart) return;
+  historyChart = new Chart(el('historyChart').getContext('2d'), {
+    type: 'bar',
+    data: { labels: [], datasets: [
+      { label: 'HIGH',   data: [], backgroundColor: '#f8514966' },
+      { label: 'MEDIUM', data: [], backgroundColor: '#e3b34166' },
+    ]},
+    options: {
+      animation: false, responsive: true, maintainAspectRatio: true,
+      scales: {
+        x: { stacked: true, ticks: { color: '#8b949e', font: { size: 10 }, maxTicksLimit: 12 }, grid: { color: '#30363d' } },
+        y: { stacked: true, beginAtZero: true, ticks: { color: '#8b949e', font: { size: 11 } }, grid: { color: '#30363d' } }
+      },
+      plugins: { legend: { labels: { color: '#c9d1d9' } } }
+    }
+  });
+}
+
+async function loadHistory(hours) {
+  initHistoryChart();
+  document.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+  event && event.target && event.target.classList.add('active');
+
+  const to   = Math.floor(Date.now() / 1000);
+  const from = to - hours * 3600;
+
+  try {
+    const r = await fetch(`/history?from_ts=${from}&to_ts=${to}&limit=500`);
+    const j = await r.json();
+    const alerts = j.alerts || [];
+
+    el('history-count-badge').textContent = alerts.length + ' alerts';
+
+    // Bucket into time slots for chart
+    const buckets = hours <= 1 ? 12 : hours <= 6 ? 12 : hours <= 24 ? 24 : 28;
+    const slot = (to - from) / buckets;
+    const highCounts = new Array(buckets).fill(0);
+    const medCounts  = new Array(buckets).fill(0);
+    const labels = [];
+    for (let i = 0; i < buckets; i++) {
+      const t = new Date((from + i * slot) * 1000);
+      labels.push(hours <= 24 ? t.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : t.toLocaleDateString([], {month:'short',day:'numeric'}));
+    }
+    alerts.forEach(a => {
+      const idx = Math.min(buckets - 1, Math.floor((a.timestamp - from) / slot));
+      if (idx >= 0) {
+        if (a.severity === 'HIGH') highCounts[idx]++;
+        else medCounts[idx]++;
+      }
+    });
+    historyChart.data.labels = labels;
+    historyChart.data.datasets[0].data = highCounts;
+    historyChart.data.datasets[1].data = medCounts;
+    historyChart.update('none');
+
+    // Table
+    const tbody = el('history-tbody');
+    tbody.innerHTML = '';
+    if (!alerts.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">No alerts in this time range.</td></tr>';
+      return;
+    }
+    alerts.forEach(a => {
+      const score = parseFloat(a.score||0);
+      const c = scoreColor(score);
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td style="color:var(--text-muted);white-space:nowrap;">${fmtDateTime(a.timestamp)}</td>
+        <td><span class="sev-badge sev-${a.severity}">${a.severity}</span></td>
+        <td><code>${a.threat_type||'—'}</code></td>
+        <td>${a.src_ip||'—'}</td>
+        <td>${a.dst_ip||'—'}</td>
+        <td style="color:var(--accent);">${a.geo_country||'—'}</td>
+        <td><span class="chip" style="background:${c}22;color:${c};border:1px solid ${c}44;">${score.toFixed(1)}</span></td>`;
+      tbody.appendChild(tr);
+    });
+  } catch(e) { console.error(e); }
+}
+
+// ── Behavioral tab ─────────────────────────────────────────────────────────
+
+async function refreshBehavioral() {
+  try {
+    const r = await fetch('/behavioral');
+    const j = await r.json();
+    const profiles = j.profiles || [];
+    el('beh-count-badge').textContent = profiles.length + ' IPs tracked';
+    const tbody = el('beh-tbody');
+    tbody.innerHTML = '';
+    if (!profiles.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">No behavioral data collected yet.</td></tr>';
+      return;
+    }
+    profiles.sort((a,b) => b.packet_count - a.packet_count).forEach(p => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td style="font-weight:600;">${p.ip}</td>
+        <td>${p.packet_count.toLocaleString()}</td>
+        <td>${(p.byte_count/1024).toFixed(1)}</td>
+        <td>${p.unique_ports}</td>
+        <td>${p.unique_dsts}</td>
+        <td style="color:var(--text-muted);">${fmtDateTime(p.last_seen)}</td>`;
+      tbody.appendChild(tr);
+    });
+  } catch(e) { console.error(e); }
+}
+
+// ── PCAP tab ───────────────────────────────────────────────────────────────
+
+function initPcapDefaults() {
+  const now = new Date();
+  const anHourAgo = new Date(now.getTime() - 3600000);
+  el('pcap-to').value   = now.toISOString().slice(0,16);
+  el('pcap-from').value = anHourAgo.toISOString().slice(0,16);
+}
+
+async function exportPcap() {
+  const from = Math.floor(new Date(el('pcap-from').value).getTime() / 1000);
+  const to   = Math.floor(new Date(el('pcap-to').value).getTime() / 1000);
+  window.location.href = `/pcap/export?from_ts=${from}&to_ts=${to}`;
+}
+
+async function importPcap() {
+  const file = el('pcap-file').files[0];
+  if (!file) { alert('Select a .pcap file first.'); return; }
+  const res = el('pcap-result');
+  res.textContent = 'Analysing…';
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    const r = await fetch('/pcap/import', { method: 'POST', body: fd });
+    const j = await r.json();
+    if (j.error) {
+      res.textContent = '✗ Error: ' + j.error;
+      res.style.color = 'var(--red)';
+    } else {
+      res.textContent = `✓ Done: ${j.packets_processed} packets analysed, ${j.alerts_triggered} alerts triggered.`;
+      res.style.color = 'var(--green)';
+    }
+  } catch(e) {
+    res.textContent = '✗ ' + e.message;
+    res.style.color = 'var(--red)';
+  }
+}
+
+// ── WebSocket ──────────────────────────────────────────────────────────────
+
+const WS_URL = `ws://${location.host}/ws`;
+let ws, reconnectTimer;
+
+function connect() {
+  ws = new WebSocket(WS_URL);
+  ws.onopen = () => {
+    el('status-text').textContent = 'Connected';
+    clearTimeout(reconnectTimer);
+  };
+  ws.onmessage = (evt) => {
+    let msg; try { msg = JSON.parse(evt.data); } catch { return; }
+    if (msg.type === 'stats')    { updateStats(msg.data); }
+    else if (msg.type === 'alert')    { renderAlert(msg.data); }
+    else if (msg.type === 'snapshot') {
+      if (msg.data.stats)    updateStats(msg.data.stats);
+      if (msg.data.alerts)   msg.data.alerts.slice().reverse().forEach(renderAlert);
+      if (msg.data.threats)  renderThreats(msg.data.threats);
+      if (msg.data.breakdown) updateBreakdown(msg.data.breakdown);
+      if (msg.data.devices)  {
+        // Pre-populate devices table if on that tab
+        el('device-count-badge').textContent = msg.data.devices.length + ' device' + (msg.data.devices.length !== 1 ? 's' : '');
+      }
+    }
+  };
+  ws.onclose = () => {
+    el('status-dot').className = 'dot';
+    el('status-text').textContent = 'Reconnecting…';
+    reconnectTimer = setTimeout(connect, 3000);
+  };
+  ws.onerror = () => ws.close();
+}
+
+// ── Periodic REST refreshes ────────────────────────────────────────────────
+
+async function refreshThreats() {
+  try {
+    const r = await fetch('/threats');
+    const j = await r.json();
+    renderThreats(j.threats || []);
+  } catch {}
+}
+
+async function refreshBreakdown() {
+  try {
+    const r = await fetch('/breakdown');
+    const j = await r.json();
+    updateBreakdown(j.breakdown || []);
+  } catch {}
+}
+
+// ── Init ───────────────────────────────────────────────────────────────────
+
+connect();
+initPcapDefaults();
+setInterval(refreshThreats, 15000);
+setInterval(refreshBreakdown, 20000);
+setInterval(() => {
+  if (el('tab-devices').classList.contains('active')) refreshDevices();
+  if (el('tab-behavioral').classList.contains('active')) refreshBehavioral();
+}, 10000);
+refreshBreakdown();
+</script>
+</body>
+</html>

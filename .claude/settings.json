@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(echo \"PID=$!\")",
+      "Bash(python -m uvicorn dashboard.server:app --port 8000)",
+      "Bash(fuser -k 8000/tcp)",
+      "Bash(python3 -c ' *)"
+    ]
+  }
+}

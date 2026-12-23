@@ -1,197 +1,100 @@
-# HomeGuard — Network Threat Detection System
+# HomeGuard SOC v3: home-network threat detection
 
-A real-time home network security monitor that captures live packets, scores
-threats with machine learning, queries external threat intelligence feeds, and
-streams alerts to a sleek dark-themed web dashboard.
+HomeGuard watches the traffic on a home network the way a company's security operations centre (SOC) watches theirs. It records every flow and every device, keeps a searchable SIEM-style event log, scores each IP address, groups related alerts into incidents mapped to MITRE ATT&CK, and tells you in plain words what happened and what to do.
 
----
+It ships with a built-in attack simulator, so you can watch a port scan, a botnet infection or a full multi-stage intrusion arrive in real time without touching a real network.
 
-## Architecture
+The full before/after audit of this repository, the team structure that built v3 and all test results are in [docs/REPO_REPORT.md](docs/REPO_REPORT.md).
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                     HomeGuard                           │
-│                                                         │
-│  ┌──────────────┐     ┌──────────────────────────────┐  │
-│  │ Packet       │────▶│       Threat Engine          │  │
-│  │ Capture      │     │  • Blocklist matching        │  │
-│  │ Agent        │     │  • Isolation Forest (ML)     │  │
-│  │ (scapy)      │     │  • Threat scoring 0-100      │  │
-│  └──────────────┘     └──────────┬───────────────────┘  │
-│                                  │                       │
-│           ┌──────────────────────┼──────────────┐        │
-│           ▼                      ▼              ▼        │
-│   ┌──────────────┐   ┌──────────────┐  ┌─────────────┐  │
-│   │  Threat Intel│   │  Notifier    │  │  SQLite DB  │  │
-│   │  • VirusTotal│   │  • Desktop   │  │  logs.db    │  │
-│   │  • URLhaus   │   │  • Email     │  └─────────────┘  │
-│   └──────────────┘   └──────────────┘                   │
-│                                                         │
-│   ┌─────────────────────────────────────────────────┐   │
-│   │  FastAPI Dashboard (port 8000)                  │   │
-│   │  • REST: /alerts  /traffic  /threats            │   │
-│   │  • WebSocket /ws — live streaming               │   │
-│   │  • Dark-themed SPA with Chart.js                │   │
-│   └─────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────┘
-```
-
----
-
-## Installation
-
-### 1. Clone / download the project
+## Quick start (simulated home network, nothing leaves your machine)
 
 ```bash
-git clone <repo-url>
-cd threat-detection-system
-```
-
-### 2. Create a virtual environment (recommended)
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-```
-
-### 3. Install dependencies
-
-```bash
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+python run.py                                        # demo mode at http://127.0.0.1:8000
+python run.py --scenario apt_kill_chain --speed 5    # demo plus a live attack after 5 s
+python run.py --list-scenarios
 ```
 
-> **Linux / macOS**: scapy requires root or `CAP_NET_RAW` for live capture.
-> If you run without root the system automatically falls back to **simulate
-> mode**, which generates synthetic traffic for testing.
+Open http://127.0.0.1:8000. The console has nine views:
 
-### 4. Configure
+| View | What it shows |
+|---|---|
+| Overview | Risk gauge, live traffic chart, animated network map, newest alerts and incidents |
+| Traffic | Packets per second, bytes, protocol mix, top talkers, live packet feed |
+| IP table | Every IP seen: zone, device type, vendor, risk 0–100, status, flags; block or trust it from the side drawer |
+| Alerts | Every alert with severity, MITRE technique, evidence and a recommended action |
+| Incidents | Related alerts told as one story, with the attack's stages in kill-chain order |
+| Logs (SIEM) | Searchable event log, for example `severity:high ip:192.168.1.20 -source:router` |
+| Router | Router events from syslog, admin logins, DHCP leases |
+| Simulation | Pick an attack, set its speed, run it and watch detection happen |
+| Settings | Notifications, blocklists, data export, HTML incident report |
 
-Edit `config.yaml`:
+All demo traffic uses documentation address ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) and a simulated 192.168.1.0/24 home network. The simulator never sends a packet.
 
-```yaml
-network:
-  interface: "eth0"       # your NIC (ip link / ifconfig to find it)
+### Attack scenarios
 
-virustotal:
-  api_key: "YOUR_KEY"     # free key at virustotal.com
-  enabled: true
+`port_scan`, `ssh_brute_force`, `c2_beacon`, `dns_tunnel`, `arp_spoof`, `ddos_flood`, `data_exfil`, `rogue_device`, `iot_botnet`, `apt_kill_chain` (recon → initial access → credential theft → lateral movement → command and control → exfiltration) and `router_takeover`.
 
-email:
-  enabled: true
-  smtp_host: "smtp.gmail.com"
-  smtp_port: 587
-  sender: "you@gmail.com"
-  password: "app-password" # Google → Account → App Passwords
-  recipient: "admin@example.com"
-```
+## Monitoring a real network (live mode)
 
----
-
-## Running the Project
-
-### Option A — Full stack (recommended)
+Live mode captures packets with scapy and needs root or the packet-capture capability.
 
 ```bash
-# Run with root for live capture:
-sudo python -m dashboard.server
-
-# Without root (simulate mode — no real packet capture):
-python -m dashboard.server
+sudo python run.py --live --iface wlan0
 ```
 
-Open your browser at **http://localhost:8000**
+- Live mode uses `logs.db` and demo mode uses `logs-sim.db`, so demo data never leaks into live monitoring. `--db PATH` picks another file.
+- For the first 5 minutes HomeGuard learns which devices belong on your network. After that, new devices, rogue DHCP clients, ARP spoofing and unexpected subnets raise alerts. After adding devices, start a new learning period with `POST /api/inventory/relearn`.
+- Set `inventory.home_networks` in `config.yaml` to your LAN (for example `192.168.0.0/24` or `10.0.0.0/24`); IPv6 prefixes are accepted.
+- A Wi-Fi extender that answers for several devices can be marked with `POST /api/ips/<ip>/flag {"flag": "bridge"}` so it is not mistaken for ARP spoofing.
+- To read router logs, point your router's remote syslog at this machine, set `syslog.allowed_senders` to your router's IP and start with `--syslog`.
 
-### Option B — Individual modules
+### Opening the console to other devices on your LAN
+
+The server binds to 127.0.0.1 by default and refuses a LAN address while login is off. To expose it:
 
 ```bash
-# Packet capture agent only (prints packets to stdout):
-python agent/packet_capture.py --simulate
-
-# Dashboard only (no capture — useful for reviewing stored data):
-python -m uvicorn dashboard.server:app --port 8000
+python -m dashboard.auth          # prints a password hash
+# in config.yaml: auth.enabled: true, auth.password_hash: "<hash>"
+python run.py --host 0.0.0.0
 ```
 
----
+Failed logins are rate limited per client, sessions are signed, HttpOnly and SameSite=Strict, and cross-site writes and DNS-rebinding requests are refused.
 
-## Module Overview
+## Offline demo (one HTML file, no server)
 
-| File | Purpose |
-|------|---------|
-| `agent/packet_capture.py` | Scapy-based packet sniffer; falls back to synthetic traffic |
-| `engine/threat_engine.py` | Blocklist + Isolation Forest scoring; SQLite persistence |
-| `engine/threat_intel.py` | VirusTotal + URLhaus API clients with TTL cache |
-| `alerts/notifier.py` | Desktop (plyer) + email (smtplib) alert delivery |
-| `dashboard/server.py` | FastAPI REST + WebSocket server |
-| `dashboard/index.html` | Single-page dark-themed dashboard |
-| `data/malicious_ips.txt` | Local blocklist (IPs + domains, one per line) |
-| `config.yaml` | All configuration in one place |
-| `logs.db` | Auto-created SQLite database (packets + alerts) |
+```bash
+python tools/build_demo.py --out homeguard-demo.html
+```
 
----
+It plays a recorded replay of a rogue device and a full kill-chain attack in the real console, with no network requests.
 
-## Threat Scoring Logic
+## Tests
 
-Each packet receives a score from **0** to **100**:
+```bash
+pip install pytest httpx
+pytest -q          # about 390 tests, about 70 s
+```
 
-| Score range | Classification | Action |
-|------------|----------------|--------|
-| 0 – 69 | Clean / Low | Logged only |
-| 70 – 84 | **MEDIUM** threat | Desktop notification |
-| 85 – 100 | **HIGH** threat | Desktop + email alert |
+The suite covers every detector, all 11 scenarios, baseline quietness (no false alarms on normal traffic), throughput, the SIEM query language, database migration from v2, every REST endpoint, the WebSocket feed, authentication, the syslog parser, PCAP import and export, and the front-end (syntax, static security checks, and a jsdom replay harness when Node and jsdom are installed). GitHub Actions runs it on every push (`.github/workflows/tests.yml`).
 
-Scoring rules (highest wins):
+## Project layout
 
-1. **Blocklist IP match** → 95
-2. **Blocklist domain (DNS query)** → 90
-3. **Suspicious port** (4444, 1337, 31337 …) → 80
-4. **Risky service port** (23, 135, 445 …) → 65
-5. **Oversized packet** on non-web port → 55
-6. **ML anomaly** (Isolation Forest) → up to 60
+```
+run.py                 launcher (demo / live, scenarios, safety checks)
+config.yaml            all settings; secrets are placeholders
+engine/                detection core: features, rules, DPI, behaviour, ML, blocklists,
+                       inventory (IP table), SIEM store, incidents, MITRE mapping
+simulation/            synthetic home network, benign baseline, 11 attack scenarios
+agent/                 live capture (scapy), PCAP import/export, syslog receiver
+alerts/notifier.py     desktop, email and webhook notifications with rate limits
+dashboard/             FastAPI server (REST + WebSocket), auth, HTML report, console UI
+tools/                 replay recorder, offline demo builder, front-end harness
+tests/                 pytest suite
+docs/                  REPO_REPORT.md, CONTRACT.md (team interfaces), team hand-offs
+```
 
----
+## Responsible use
 
-## Updating the Blocklist
-
-Add IPs or domains to `data/malicious_ips.txt` — one per line, comments start with `#`. The engine reloads on restart.
-
-Public blocklist sources:
-- [Feodo Tracker](https://feodotracker.abuse.ch/blocklist/)
-- [Emerging Threats](https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt)
-- [AbuseIPDB](https://www.abuseipdb.com/)
-
----
-
-## Dashboard Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | Dashboard UI |
-| `GET` | `/alerts` | Last 50 alerts (JSON) |
-| `GET` | `/traffic` | Live traffic stats (JSON) |
-| `GET` | `/threats` | Top threat sources (JSON) |
-| `WS` | `/ws` | Real-time alert + stats stream |
-
----
-
-## Screenshots
-
-> *(Add screenshots here after first run)*
-
-- `docs/screenshot-dashboard.png` — Main dashboard view
-- `docs/screenshot-alerts.png` — Alert feed with threat scores
-
----
-
-## Security Notes
-
-- **No data leaves your machine** unless VirusTotal / URLhaus queries are enabled.
-- Email credentials are stored in plain-text `config.yaml` — use an app-specific
-  password and restrict file permissions: `chmod 600 config.yaml`.
-- Run with least privilege — use `setcap cap_net_raw+ep $(which python3)` instead
-  of full root where possible.
-
----
-
-## License
-
-MIT — free to use, modify, and distribute.
+Only monitor networks you own or have permission to monitor.

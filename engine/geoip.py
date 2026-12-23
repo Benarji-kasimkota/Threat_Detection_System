@@ -6,21 +6,23 @@ To enable: download GeoLite2-City.mmdb from https://dev.maxmind.com/geoip/geolit
 and place it at data/GeoLite2-City.mmdb  (free registration required).
 """
 
+import ipaddress
 import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+from engine.netutil import resolve_path
+
 logger = logging.getLogger(__name__)
 
-_PRIVATE_PREFIXES = ("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.",
-                     "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.",
-                     "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.",
-                     "127.", "::1", "fe80:")
-
-
 def _is_private(ip: str) -> bool:
-    return any(ip.startswith(p) for p in _PRIVATE_PREFIXES)
+    """True for anything that is not a globally routable address (RFC1918,
+    loopback, link-local, CGNAT, documentation ranges, multicast ...)."""
+    try:
+        return not ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return True
 
 
 class GeoIPLookup:
@@ -32,20 +34,20 @@ class GeoIPLookup:
         if not self._enabled:
             return
 
-        db_path = Path(geo_cfg.get("db_path", "data/GeoLite2-City.mmdb"))
+        db_path = Path(resolve_path(geo_cfg.get("db_path", "data/GeoLite2-City.mmdb")))
         try:
             import geoip2.database
             if db_path.exists():
                 self._reader = geoip2.database.Reader(str(db_path))
                 logger.info("GeoIP database loaded from %s", db_path)
             else:
-                logger.warning(
+                logger.info(
                     "GeoIP database not found at %s — GeoIP disabled. "
                     "Download free DB from https://dev.maxmind.com/geoip/geolite2-free-geolocation-data",
                     db_path,
                 )
         except ImportError:
-            logger.warning("geoip2 package not installed — GeoIP disabled.")
+            logger.info("geoip2 package not installed — GeoIP disabled.")
 
     @property
     def available(self) -> bool:
@@ -53,16 +55,20 @@ class GeoIPLookup:
 
     def lookup(self, ip: str) -> dict:
         """Return geo info dict for an IP. Returns {} for private IPs or on any failure."""
-        if not self._reader or _is_private(ip):
+        if not self._reader or not ip or _is_private(ip):
             return {}
+        return dict(self._cached(ip))
+
+    @lru_cache(maxsize=4096)
+    def _cached(self, ip: str) -> tuple:
         try:
             resp = self._reader.city(ip)
-            return {
+            return tuple({
                 "country": resp.country.name or "",
                 "country_iso": resp.country.iso_code or "",
                 "city": resp.city.name or "",
                 "lat": resp.location.latitude,
                 "lon": resp.location.longitude,
-            }
+            }.items())
         except Exception:
-            return {}
+            return ()

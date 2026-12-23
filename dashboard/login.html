@@ -3,49 +3,112 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HomeGuard — Login</title>
+  <meta name="color-scheme" content="dark" />
+  <meta name="referrer" content="no-referrer" />
+  <title>HomeGuard SOC — Sign in</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2322d3ee'/%3E%3Cpath d='M12 4.5l6 2.4v4.5c0 3.8-2.6 7.1-6 8.3-3.4-1.2-6-4.5-6-8.3V6.9z' fill='none' stroke='%23031318' stroke-width='2'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="static/css/app.css" />
   <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    :root {
-      --bg: #0d1117; --surface: #161b22; --border: #30363d;
-      --accent: #58a6ff; --red: #f85149; --text: #c9d1d9; --text-muted: #8b949e;
-    }
-    body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif;
-           display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-            padding: 40px; width: 360px; }
-    .logo { font-size: 22px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
-    .sub  { color: var(--text-muted); font-size: 13px; margin-bottom: 28px; }
-    label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
-    input[type=password] {
-      width: 100%; padding: 10px 14px; background: #0d1117; border: 1px solid var(--border);
-      border-radius: 6px; color: var(--text); font-size: 14px; outline: none;
-    }
-    input[type=password]:focus { border-color: var(--accent); }
-    button { width: 100%; margin-top: 18px; padding: 11px; background: var(--accent);
-             border: none; border-radius: 6px; color: #0d1117; font-weight: 700;
-             font-size: 14px; cursor: pointer; }
-    button:hover { opacity: 0.9; }
-    .error { color: var(--red); font-size: 12px; margin-top: 12px; text-align: center; }
+    body { overflow: auto; display: grid; place-items: center; min-height: 100vh; min-height: 100dvh; padding: 20px; }
+    .login { position: relative; z-index: 1; width: min(420px, 100%); }
+    .login .card { padding: 30px 28px 26px; }
+    .login .brand { padding: 0 0 22px; }
+    .login .brand-mark { width: 46px; height: 46px; border-radius: 14px; }
+    .login h1 { font-size: 21px; margin: 0 0 4px; letter-spacing: -.01em; }
+    .login p.lead { margin: 0 0 22px; color: var(--muted); font-size: 13.5px; }
+    .login label { display: block; font-size: 12px; font-weight: 650; color: var(--text-2); margin-bottom: 7px; letter-spacing: .04em; }
+    .pw { position: relative; }
+    .pw .input { padding-right: 46px; height: 44px; font-size: 15px; }
+    .pw button { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 34px; height: 34px; border: 0; background: transparent; color: var(--muted); border-radius: 8px; cursor: pointer; display: grid; place-items: center; }
+    .pw button:hover { color: var(--text); background: rgba(255,255,255,.06); }
+    .login .btn.primary { width: 100%; height: 44px; margin-top: 18px; font-size: 14.5px; }
+    .msg { display: none; align-items: flex-start; gap: 10px; margin-bottom: 16px; padding: 11px 13px; border-radius: 11px; font-size: 13px; }
+    .msg.show { display: flex; }
+    .msg.err { background: rgba(244,63,94,.12); border: 1px solid rgba(244,63,94,.4); color: #fecdd3; }
+    .msg.lock { background: rgba(251,191,36,.12); border: 1px solid rgba(251,191,36,.4); color: #fde68a; }
+    .caps { display: none; margin-top: 8px; font-size: 12px; color: var(--warn); }
+    .caps.show { display: block; }
+    .foot { margin-top: 18px; text-align: center; font-size: 12px; color: var(--dim); }
+    .scan { position: absolute; inset: -40px; z-index: -1; border-radius: 50%; background: conic-gradient(from 0deg, transparent 0 80%, rgba(34,211,238,.18) 92%, transparent 100%); filter: blur(30px); animation: spin 9s linear infinite; }
+    .card.shake { animation: shake .4s; }
+    @keyframes shake { 20%, 60% { transform: translateX(-6px); } 40%, 80% { transform: translateX(6px); } }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="logo">🛡 HomeGuard</div>
-    <div class="sub">Network Threat Detection System</div>
-    <form method="POST" action="/login">
-      <label for="password">Password</label>
-      <input type="password" id="password" name="password" autofocus placeholder="Enter password" />
-      <button type="submit">Sign In</button>
-    </form>
-    <script>
-      if (location.search.includes('error=1')) {
-        const err = document.createElement('p');
-        err.className = 'error';
-        err.textContent = 'Invalid password. Please try again.';
-        document.querySelector('form').appendChild(err);
+  <main class="login">
+    <div class="scan" aria-hidden="true"></div>
+    <div class="card" id="card">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="i lg" viewBox="0 0 24 24"><path d="M12 2.5l7.5 3v5.6c0 4.7-3.2 8.9-7.5 10.4-4.3-1.5-7.5-5.7-7.5-10.4V5.5z"/><path d="M8.8 12.2l2.2 2.2 4.4-4.6"/></svg>
+        </div>
+        <div>
+          <div class="brand-name">HomeGuard</div>
+          <div class="brand-sub">Security Ops Console</div>
+        </div>
+      </div>
+      <h1>Sign in</h1>
+      <p class="lead">Enter the console password to view your network's security status.</p>
+
+      <div class="msg err" id="msg-error" role="alert">
+        <svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l9.3 16.3H2.7z"/><path d="M12 9.5v4.5"/><path d="M12 17.2h.01"/></svg>
+        <span>Incorrect password. Please try again.</span>
+      </div>
+      <div class="msg lock" id="msg-locked" role="alert">
+        <svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10.5h12v10H6z"/><path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3"/></svg>
+        <span><b>Too many attempts.</b> Sign-in is temporarily locked for security. <span id="lock-wait">Wait a minute, then try again.</span></span>
+      </div>
+
+      <form method="POST" action="/login" id="form" autocomplete="on">
+        <label for="password">Password</label>
+        <div class="pw">
+          <input class="input" type="password" id="password" name="password" required autocomplete="current-password" autofocus aria-describedby="caps" />
+          <button type="button" id="toggle" aria-label="Show password" aria-pressed="false">
+            <svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><path d="M12 9.2a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6z"/></svg>
+          </button>
+        </div>
+        <div class="caps" id="caps" aria-live="polite">Caps Lock is on</div>
+        <button class="btn primary" type="submit" id="submit">Sign in</button>
+      </form>
+      <div class="foot">Protected console · session expires automatically</div>
+    </div>
+  </main>
+  <script>
+    (function () {
+      var p = new URLSearchParams(location.search).get('error');
+      var card = document.getElementById('card');
+      if (p === 'locked') {
+        document.getElementById('msg-locked').classList.add('show');
+        // retry=N from the server: count down (number only, written with textContent)
+        var left = parseInt(new URLSearchParams(location.search).get('retry'), 10);
+        var waitEl = document.getElementById('lock-wait'), btn = document.getElementById('submit');
+        if (left > 0 && left < 3600) {
+          btn.disabled = true;
+          var tick = function () {
+            if (left <= 0) { waitEl.textContent = 'You can try again now.'; btn.disabled = false; return; }
+            waitEl.textContent = 'Try again in ' + left + ' s.'; left -= 1; setTimeout(tick, 1000);
+          };
+          tick();
+        }
       }
-    </script>
-  </div>
+      else if (p) { document.getElementById('msg-error').classList.add('show'); card.classList.add('shake'); }
+      var pw = document.getElementById('password'), t = document.getElementById('toggle');
+      t.addEventListener('click', function () {
+        var show = pw.type === 'password';
+        pw.type = show ? 'text' : 'password';
+        t.setAttribute('aria-pressed', String(show));
+        t.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+        pw.focus();
+      });
+      pw.addEventListener('keyup', function (e) {
+        if (e.getModifierState) document.getElementById('caps').classList.toggle('show', e.getModifierState('CapsLock'));
+      });
+      document.getElementById('form').addEventListener('submit', function () {
+        pw.type = 'password';
+        var b = document.getElementById('submit');
+        b.disabled = true; b.textContent = 'Signing in…';
+      });
+    })();
+  </script>
 </body>
 </html>

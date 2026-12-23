@@ -65,7 +65,7 @@ class VirusTotalClient:
             resp.raise_for_status()
             return resp.json()
         except requests.RequestException as exc:
-            logger.warning("VirusTotal request failed: %s", exc)
+            logger.info("VirusTotal request failed: %s", exc)
             return None
 
     def check_ip(self, ip: str) -> ThreatVerdict:
@@ -133,7 +133,7 @@ class URLhausClient:
             resp.raise_for_status()
             return resp.json()
         except requests.RequestException as exc:
-            logger.warning("URLhaus request failed: %s", exc)
+            logger.info("URLhaus request failed: %s", exc)
             return None
 
     def check_host(self, host: str) -> ThreatVerdict:
@@ -206,6 +206,8 @@ class ThreatIntelService:
                 self._vt_enabled = False
 
         self._urlhaus = URLhausClient(cache_ttl=uh_cfg.get("cache_ttl_seconds", 1800))
+        # URLhaus host lookups are opt-in (urlhaus.lookup_enabled); never per packet.
+        self._urlhaus_enabled = bool(uh_cfg.get("lookup_enabled", False))
 
     def check_indicator(self, indicator: str, kind: str = "ip") -> ThreatVerdict:
         """Check an IP or domain across all configured sources.
@@ -223,10 +225,11 @@ class ThreatIntelService:
             except Exception as exc:
                 logger.error("VirusTotal check error: %s", exc)
 
-        try:
-            verdicts.append(self._urlhaus.check_host(indicator))
-        except Exception as exc:
-            logger.error("URLhaus check error: %s", exc)
+        if self._urlhaus_enabled:
+            try:
+                verdicts.append(self._urlhaus.check_host(indicator))
+            except Exception as exc:
+                logger.info("URLhaus check error: %s", exc)
 
         malicious = [v for v in verdicts if v.is_malicious]
         if malicious:
@@ -237,3 +240,102 @@ class ThreatIntelService:
             return ThreatVerdict(indicator, False, 0.0, "clean")
 
         return ThreatVerdict(indicator, False, 0.0, "no_data")
+
+
+# ---------------------------------------------------------------------------
+# Background (non-blocking) intel lookups for the engine
+# ---------------------------------------------------------------------------
+
+import queue as _queue
+import threading as _threading
+
+
+class AsyncIntel:
+    """Optional, off by default. Queues external IPs (and, if
+    `urlhaus.lookup_enabled`, DNS names) for background reputation checks.
+
+    * Active only when VirusTotal is enabled with a real key, or URLhaus
+      lookups are explicitly enabled.
+    * Never blocks the packet path: submit() is a non-blocking put on a
+      bounded queue; each indicator is checked at most once per cache TTL.
+    * Rate limited (`virustotal.requests_per_minute`, default 4 — the free tier).
+    * on_verdict(indicator, kind, verdict) is called from the worker thread for
+      malicious verdicts only.
+    """
+
+    def __init__(self, config: dict, on_verdict=None):
+        vt = config.get("virustotal", {}) or {}
+        uh = config.get("urlhaus", {}) or {}
+        key = str(vt.get("api_key") or "")
+        self.vt_enabled = bool(vt.get("enabled", False)) and bool(key) and key != "YOUR_VIRUSTOTAL_API_KEY"
+        self.urlhaus_enabled = bool(uh.get("lookup_enabled", False))
+        self.enabled = self.vt_enabled or self.urlhaus_enabled
+        self._rpm = max(1, int(vt.get("requests_per_minute", 4)))
+        self._ttl = int(vt.get("cache_ttl_seconds", 3600))
+        self._on_verdict = on_verdict
+        self._config = config
+        self._seen: dict[str, float] = {}
+        self._q: "_queue.Queue[tuple[str, str]]" = _queue.Queue(maxsize=200)
+        self._stop = _threading.Event()
+        self._thread = None
+        self._svc = None
+        self.stats = {"enabled": self.enabled, "queued": 0, "checked": 0, "malicious": 0, "errors": 0}
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        try:
+            self._svc = ThreatIntelService(self._config)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Threat intel disabled: %s", exc)
+            self.enabled = False
+            return
+        self._thread = _threading.Thread(target=self._loop, daemon=True, name="HGThreatIntel")
+        self._thread.start()
+
+    def submit(self, indicator: str, kind: str = "ip") -> None:
+        if not self.enabled or not indicator:
+            return
+        if kind == "domain" and not self.urlhaus_enabled:
+            return
+        if kind == "ip" and not self.vt_enabled and not self.urlhaus_enabled:
+            return
+        now = time.time()
+        last = self._seen.get(indicator)
+        if last and now - last < self._ttl:
+            return
+        self._seen[indicator] = now
+        if len(self._seen) > 20000:
+            self._seen.clear()
+        try:
+            self._q.put_nowait((indicator, kind))
+            self.stats["queued"] += 1
+        except _queue.Full:
+            pass
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def join(self, timeout: float = 2.0) -> None:
+        if self._thread:
+            self._thread.join(timeout)
+
+    def _loop(self) -> None:
+        interval = 60.0 / self._rpm
+        while not self._stop.is_set():
+            try:
+                indicator, kind = self._q.get(timeout=0.5)
+            except _queue.Empty:
+                continue
+            try:
+                verdict = self._svc.check_indicator(indicator, kind)
+                self.stats["checked"] += 1
+                if verdict.is_malicious:
+                    self.stats["malicious"] += 1
+                    if self._on_verdict:
+                        self._on_verdict(indicator, kind, verdict)
+            except Exception as exc:  # noqa: BLE001
+                self.stats["errors"] += 1
+                logger.debug("Intel lookup failed for %s: %s", indicator, exc)
+            if self._stop.wait(interval):
+                return

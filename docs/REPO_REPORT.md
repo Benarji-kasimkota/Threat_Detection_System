@@ -125,7 +125,7 @@ Run on this branch with `pytest -q`:
 - **Live capture was not run on a real network** (not possible in the sandbox). Live-mode logic is tested with synthetic packets, including the false-positive cases the reviewer found.
 - Blocklist feeds (abuse.ch, Spamhaus) could not be fetched from the sandbox; feed parsing is tested with sample data and a failing feed causes no startup delay.
 - GeoIP needs the free MaxMind database file; without it, countries are blank.
-- Lower-priority review items left for later: event-loop serialisation is improved but not measurably faster; notifications for the very last alerts can be dropped at shutdown; the replay inside the offline demo was recorded before fix round 2 (it still plays correctly).
+- Lower-priority review items left for later: event-loop serialisation is improved but not measurably faster; notifications for the very last alerts can be dropped at shutdown.
 
 ## 7. How to run
 

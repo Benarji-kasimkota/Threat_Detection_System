@@ -1,34 +1,57 @@
 # HomeGuard Custom Detection Rules
-# Add your own rules here. No Python required.
+# Add your own rules here. No Python required. Reload from the Rules page
+# (or POST /api/rules/reload) — no restart needed.
 #
-# Fields available: src_ip, dst_ip, dst_port, protocol, pkt_size, dns_query, timestamp
-# Operators: ==, !=, >, >=, <, <=, in, not_in
-# Logic: AND (default), OR
+# Fields: src_ip dst_ip src_port dst_port protocol pkt_size dns_query tcp_flags
+#         app auth_result direction (inbound|outbound|internal|external)
+#         src_zone dst_zone (lan|wan) src_mac timestamp
+# Operators: == != > >= < <= in not_in contains startswith endswith regex cidr
+# Logic: AND (default) or OR
+# Score: 70–84 MEDIUM, 85–94 HIGH, >=95 CRITICAL. Below the alert threshold (70)
+#        a rule only adds a supporting signal to other detections.
+# Optional: title, description, recommendation, mitre {tactic, technique, id},
+#           dedup: src | dst | pair (how repeats are grouped; default src)
+#
+# Built-in detectors (port scan, brute force, DDoS, beaconing, DNS tunneling,
+# exfiltration, ARP spoofing, rogue/new devices, Telnet/IoT botnet, risky
+# services exposed to the internet ...) run independently of this file.
 
 rules:
-  - name: "Telnet access attempt"
+  - name: "Telnet connection attempt"
     conditions:
-      - {field: dst_port, op: "==", value: 23}
+      - {field: dst_port, op: "in", value: [23, 2323]}
+      - {field: tcp_flags, op: "==", value: "S"}
+    logic: AND
     score: 70
     type: TELNET_ACCESS
+    title: "Telnet connection attempt"
+    description: "{src_label} tried to open a Telnet session to {dst_label}. Telnet sends passwords in clear text and is the main way IoT botnets spread."
+    recommendation: "Disable Telnet on the target device and use SSH or the vendor app instead."
+    mitre: {tactic: "Lateral Movement", technique: "Remote Services", id: "T1021"}
     enabled: true
 
-  - name: "RDP exposure"
+  - name: "RDP reachable from the internet"
     conditions:
       - {field: dst_port, op: "==", value: 3389}
       - {field: protocol, op: "==", value: "TCP"}
+      - {field: direction, op: "==", value: "inbound"}
     logic: AND
-    score: 65
+    score: 75
     type: RDP_EXPOSURE
+    title: "Remote Desktop exposed to the internet"
+    mitre: {tactic: "Initial Access", technique: "External Remote Services", id: "T1133"}
     enabled: true
 
-  - name: "SMB lateral movement"
+  - name: "SMB from the internet"
     conditions:
       - {field: dst_port, op: "in", value: [445, 139]}
       - {field: protocol, op: "==", value: "TCP"}
+      - {field: direction, op: "==", value: "inbound"}
     logic: AND
     score: 72
-    type: SMB_LATERAL_MOVEMENT
+    type: SMB_EXPOSURE
+    title: "File sharing (SMB) reached from the internet"
+    mitre: {tactic: "Initial Access", technique: "External Remote Services", id: "T1133"}
     enabled: true
 
   - name: "Metasploit default port"
@@ -36,22 +59,32 @@ rules:
       - {field: dst_port, op: "==", value: 4444}
     score: 90
     type: METASPLOIT_INDICATOR
+    title: "Metasploit default handler port"
+    mitre: {tactic: "Command and Control", technique: "Non-Standard Port", id: "T1571"}
+    dedup: pair
     enabled: true
 
   - name: "IRC botnet port"
     conditions:
       - {field: dst_port, op: "in", value: [6667, 6668, 6669]}
+      - {field: direction, op: "==", value: "outbound"}
     score: 80
     type: IRC_BOTNET_PORT
+    title: "Outbound IRC (classic botnet channel)"
+    mitre: {tactic: "Command and Control", technique: "Non-Standard Port", id: "T1571"}
+    dedup: pair
     enabled: true
 
-  - name: "NTP amplification port"
+  - name: "NTP amplification"
     conditions:
-      - {field: dst_port, op: "==", value: 123}
+      - {field: src_port, op: "==", value: 123}
       - {field: pkt_size, op: ">", value: 468}
+      - {field: direction, op: "==", value: "inbound"}
     logic: AND
     score: 60
     type: NTP_AMPLIFICATION
+    mitre: {tactic: "Impact", technique: "Reflection Amplification", id: "T1498.002"}
+    dedup: dst
     enabled: true
 
   - name: "Very large ICMP (ping flood)"
@@ -61,11 +94,16 @@ rules:
     logic: AND
     score: 55
     type: ICMP_FLOOD
+    mitre: {tactic: "Impact", technique: "Network Denial of Service", id: "T1498"}
+    dedup: dst
     enabled: true
 
-  - name: "Database port exposure"
+  - name: "Database port reached from the internet"
     conditions:
-      - {field: dst_port, op: "in", value: [3306, 5432, 1433, 27017, 6379]}
-    score: 68
+      - {field: dst_port, op: "in", value: [3306, 5432, 1433, 27017, 6379, 9200]}
+      - {field: direction, op: "==", value: "inbound"}
+    score: 74
     type: DATABASE_PORT_EXPOSED
+    title: "Database port exposed to the internet"
+    mitre: {tactic: "Initial Access", technique: "Exploit Public-Facing Application", id: "T1190"}
     enabled: true

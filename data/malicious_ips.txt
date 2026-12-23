@@ -1,10 +1,16 @@
 # HomeGuard Malicious IP/Domain Blocklist
-# Format: one IP address or domain per line
-# Lines starting with # are comments
-# Last updated: 2024-01-01
+# Format: one entry per line — an IP address, a CIDR range (e.g. 203.0.113.0/24)
+# or a domain (matches the domain and its subdomains, e.g. "evil.example"
+# matches "a.evil.example" but not "notevil.example").
+# Lines starting with # are comments; text after # or ; on a line is ignored.
+# Last updated: 2026-12-23
 #
-# Sources: Aggregated from public threat intel feeds
-# (AbuseIPDB, Emerging Threats, Feodo Tracker, etc.)
+# Sources: example entries aggregated from public threat intel feeds
+# (AbuseIPDB, Emerging Threats, Feodo Tracker, etc.). When
+# blocklist.auto_update is enabled the engine also merges Feodo Tracker,
+# Spamhaus DROP (CIDR) and URLhaus at runtime.
+# NOTE: 91.108.4.0 / 91.108.56.0 were removed — those are Telegram's
+# legitimate ranges and caused false positives.
 
 # Known C2 / Botnet IPs (examples for testing)
 185.220.101.1
@@ -18,8 +24,6 @@
 45.142.212.101
 194.165.16.10
 194.165.16.11
-91.108.4.0
-91.108.56.0
 
 # Known malware distribution IPs
 195.123.246.138
@@ -55,3 +59,16 @@ exfil-target.example.ru
 185.125.230.132
 31.184.234.0
 91.219.28.0
+
+# ---------------------------------------------------------------------------
+# SIMULATION SAMPLES — documentation-only addresses (RFC 5737) and *.example
+# domains used by the HomeGuard attack simulator. They are not real hosts.
+# ---------------------------------------------------------------------------
+# Simulated commodity-malware C2 server (c2_beacon scenario)
+198.51.100.66
+# Simulated Mirai botnet C2 / loader range (iot_botnet scenario)
+198.51.100.13
+198.51.100.48/29
+# Simulated malicious domains
+evil-c2.example
+mirai-loader.example

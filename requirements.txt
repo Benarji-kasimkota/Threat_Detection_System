@@ -1,40 +1,37 @@
-# HomeGuard — Network Threat Detection System
-# Install with: pip install -r requirements.txt
+# HomeGuard SOC — network threat detection for home networks
+# Install with:  pip install -r requirements.txt
+# Python 3.11+ (tested on 3.13). sqlite3 ships with Python.
 
-# Network packet capture
-scapy>=2.5.0
-pyshark>=0.6
-
-# Machine learning & data processing
-scikit-learn>=1.3.0
-pandas>=2.0.0
-numpy>=1.24.0
-
-# Web framework & async server
+# --- Required -------------------------------------------------------------
+# Web server, API and WebSocket
 fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
 websockets>=12.0
+python-multipart>=0.0.6        # form login + PCAP upload
 
-# Desktop notifications
-plyer>=2.1.0
+# Packet capture / PCAP import-export (live capture also needs root or CAP_NET_RAW)
+scapy>=2.5.0
 
-# HTTP requests (for threat intelligence APIs)
+# Machine learning & data processing (Isolation Forest anomaly scoring)
+scikit-learn>=1.3.0
+numpy>=1.24.0
+pandas>=2.0.0
+
+# Configuration, HTTP (threat-intel feeds, webhooks)
+pyyaml>=6.0.1
 requests>=2.31.0
 
-# Configuration
-pyyaml>=6.0.1
-
-# Note: sqlite3 is part of the Python standard library — no pip install needed.
-
-# Optional — faster JSON (auto-used by FastAPI when installed)
-orjson>=3.9.0
-
-# GeoIP lookups (requires GeoLite2-City.mmdb — see data/README_GEOIP.md)
-geoip2>=4.7.0
-
-# Auth — password hashing & signed session tokens
+# Dashboard auth: password hashing + signed session cookies
 passlib[bcrypt]>=1.7.4
 itsdangerous>=2.1.2
 
-# File uploads (PCAP import)
-python-multipart>=0.0.6
+# --- Optional (HomeGuard runs without these; features switch off cleanly) --
+# Desktop pop-up notifications (needs a desktop session)
+plyer>=2.1.0
+# GeoIP country/city for alerts (also needs data/GeoLite2-City.mmdb from MaxMind)
+geoip2>=4.7.0
+# Faster JSON
+orjson>=3.9.0
+
+# --- Development / tests ---------------------------------------------------
+# pip install pytest httpx

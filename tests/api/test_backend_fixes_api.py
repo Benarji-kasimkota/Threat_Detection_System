@@ -177,3 +177,16 @@ def test_ws_snapshot_and_ip_table_after_action(client):
         while time.time() < deadline and not {"response", "ips"} <= seen:
             seen.add(ws.receive_json()["type"])
         assert {"response", "ips"} <= seen
+
+
+def test_ip_flag_and_relearn_routes(client):
+    """Manager integration: expose engine.set_asset_flag and engine.relearn."""
+    r = client.post("/api/ips/192.168.1.77/flag", json={"flag": "bridge", "value": True})
+    assert r.status_code == 200, r.text
+    assert "bridge" in (r.json()["asset"].get("flags") or [])
+    assert client.post("/api/ips/192.168.1.77/flag", json={"flag": "nope"}).status_code == 400
+    assert client.post("/api/ips/192.168.1.77/flag", json={"flag": "bridge", "value": "yes"}).status_code == 400
+    assert client.post("/api/ips/not-an-ip/flag", json={"flag": "bridge"}).status_code == 400
+    r = client.post("/api/inventory/relearn", json={"seconds": 60})
+    assert r.status_code == 200 and r.json()["learning"] is True
+    assert client.post("/api/inventory/relearn", json={"seconds": 1}).status_code == 400

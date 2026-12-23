@@ -426,7 +426,7 @@ class Runtime:
             topo["source"] = "simulation"
             known = {d["ip"] for d in topo.get("devices", [])} | {topo.get("router", {}).get("ip")}
             for a in table:  # devices the simulator did not declare (rogue, new) appear on the map
-                if a.get("zone") == "lan" and a["ip"] not in known:
+                if a.get("zone") in ("lan", "foreign_private") and a["ip"] not in known:
                     topo["devices"].append({"ip": a["ip"], "mac": a.get("mac"), "name": a.get("hostname") or a["ip"],
                                             "type": a.get("device_type") or "unknown", "wireless": False,
                                             "unexpected": True})
@@ -441,7 +441,7 @@ class Runtime:
             devices = [{"ip": a["ip"], "mac": a.get("mac"), "name": a.get("hostname") or a["ip"],
                         "type": a.get("device_type") or "unknown", "wireless": False,
                         "unexpected": not a.get("expected")}
-                       for a in table if a.get("zone") == "lan" and a["ip"] != router_a.get("ip")]
+                       for a in table if a.get("zone") in ("lan", "foreign_private") and a["ip"] != router_a.get("ip")]
             wan = sorted((a for a in table if a.get("zone") == "wan"),
                          key=lambda a: (-(a.get("alerts") or 0), -((a.get("packets_in") or 0) + (a.get("packets_out") or 0))))
             internet = [{"ip": a["ip"], "name": a.get("hostname") or a["ip"],
@@ -930,14 +930,14 @@ def _tick_messages(rt: Runtime, tick: int) -> list[str]:
     if packets:
         out.append(_ws_msg("packets", packets))
     if tick % 3 == 0:
-        out.append(_ws_msg("ips", rt.engine.get_ip_table()))
+        out.append(_ws_msg("ips", rt.engine.get_ip_table(limit=200)))
     if tick % 5 == 0:
         out.append(_ws_msg("topology", rt.topology()))
     return out
 
 
 def _ips_msg(rt: Runtime) -> str:
-    return _ws_msg("ips", rt.engine.get_ip_table())
+    return _ws_msg("ips", rt.engine.get_ip_table(limit=200))
 
 
 def _snapshot_msg(rt: Runtime) -> str:
@@ -1167,6 +1167,35 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
             raise HTTPException(400, str(exc)) from None
         await _after_ip_action(rt, "unblock", ip, asset)
         return {"ok": True, "asset": asset}
+
+    @api.post("/api/ips/{ip}/flag")
+    async def ip_flag(request: Request, ip: str):
+        """Set a device flag, e.g. {"flag": "bridge", "value": true} for a Wi-Fi extender that answers ARP for many IPs."""
+        rt = _rt(request)
+        ip = _valid_ip(ip)
+        data = await _body(request)
+        flag = _text(data, "flag", 40)
+        value = data.get("value", True)
+        if not isinstance(value, bool):
+            raise HTTPException(400, "value must be true or false")
+        try:
+            asset = await _call(rt.engine.set_asset_flag, ip, flag, value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        await _after_ip_action(rt, "flag", ip, asset)
+        return {"ok": True, "asset": asset}
+
+    @api.post("/api/inventory/relearn")
+    async def inventory_relearn(request: Request):
+        """Start a new learning period: devices seen during it are treated as expected."""
+        rt = _rt(request)
+        data = await _body(request)
+        seconds = data.get("seconds")
+        if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                                    or not 10 <= seconds <= 86400):
+            raise HTTPException(400, "seconds must be between 10 and 86400")
+        out = await _call(rt.engine.relearn, seconds)
+        return {"ok": True, **(out or {})}
 
     @api.get("/api/router/leases")
     async def leases(request: Request):

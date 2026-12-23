@@ -1177,6 +1177,17 @@ class ThreatEngine:
         rows = self._storage.query("SELECT * FROM alerts WHERE id=?", (alert_id,))
         return self._alert_row(rows[0]) if rows else None
 
+    def mark_notified(self, alert_id: int) -> bool:
+        """Record that an alert was delivered by email or webhook (sets alerts.notified = 1)."""
+        try:
+            alert_id = int(alert_id)
+        except (TypeError, ValueError):
+            return False
+        if not 0 <= alert_id <= _INT64_MAX:
+            return False
+        cur = self._storage.execute("UPDATE alerts SET notified=1 WHERE id=?", (alert_id,))
+        return bool(getattr(cur, "rowcount", 0))
+
     def get_alerts_in_range(self, from_ts: float, to_ts: float, limit: int = 500) -> list[dict]:
         rows = self._storage.query("SELECT * FROM alerts WHERE timestamp >= ? AND timestamp <= ? "
                                    "ORDER BY timestamp DESC LIMIT ?", (from_ts, to_ts, int(limit)))

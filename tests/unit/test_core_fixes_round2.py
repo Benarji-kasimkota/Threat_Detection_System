@@ -409,3 +409,15 @@ def test_bug6_exfil_size_threshold_and_port_whitelist():
     assert d.inspect(web, web["timestamp"], "outbound") == []
     small = pkt("192.168.1.20", "198.51.100.9", dport=9999, size=1400)
     assert d.inspect(small, small["timestamp"], "outbound") == []
+
+
+def test_mark_notified_sets_flag(engine):
+    """Manager integration: notifier on_delivered → engine.mark_notified."""
+    from simulation.controller import SimulationController  # noqa: F401  (ensures package import works)
+    alert_id = engine._storage.insert("alerts", {"timestamp": 1.0, "threat_type": "PORT_SCAN", "severity": "LOW",
+                                                 "src_ip": "203.0.113.9", "dst_ip": "192.168.1.10",
+                                                 "description": "t", "score": 10, "notified": 0})
+    assert engine.mark_notified(alert_id) is True
+    assert engine._storage.scalar("SELECT notified FROM alerts WHERE id=?", (alert_id,)) == 1
+    assert engine.mark_notified(10**30) is False
+    assert engine.mark_notified("x") is False

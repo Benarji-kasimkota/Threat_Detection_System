@@ -92,7 +92,7 @@ def build_report(engine, sim=None, config: Optional[dict] = None, capture_status
                                                        -(a.get("timestamp") or 0)))[:15]
 
     ips = _safe(engine.get_ip_table, [])
-    unexpected = [a for a in ips if (a.get("zone") == "lan" and not a.get("expected"))
+    unexpected = [a for a in ips if (a.get("zone") in ("lan", "foreign_private") and not a.get("expected"))
                   or a.get("status") in _UNEXPECTED_STATUS - {"unknown"}
                   or (set(a.get("flags") or []) & _ROGUE_FLAGS)]
     unexpected = [a for a in unexpected if a.get("status") != "blocked"]

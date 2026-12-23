@@ -9,6 +9,21 @@ Inventory — the IP table (contract §4) plus the LAN-integrity detectors:
 * ARP_SPOOFING      ARP reply that rebinds an IP to a new MAC (gateway → CRITICAL),
                     or one MAC claiming many IPs.
 * UNEXPECTED_SUBNET RFC1918 source outside `network.home_networks` seen on the LAN.
+                    Keyed per source MAC when known, otherwise per /24, and capped at
+                    `inventory.unexpected_subnet_max_per_minute` signals (default 6) so a
+                    spoofed-source flood cannot become thousands of alerts.
+
+Zones in asset records: "lan", "foreign_private" (RFC1918 outside the home networks)
+and "wan". WAN and foreign-private assets are capped (`inventory.max_wan_assets`,
+`inventory.max_foreign_assets`) and evicted least-recently-seen first; evicted IPs are
+reported by `take_evicted()` so the engine can delete them from the DB. Only LAN assets
+and non-LAN assets with alerts, flags, a manual status or a block are persisted.
+
+Packets with `source == "pcap"` (imported captures) update traffic counters but never
+learn devices, raise NEW_DEVICE or (re)bind ARP entries.
+
+Assets, leases and registrations that come from the simulator carry
+`source = "simulation"` so a live-mode engine can skip them when loading.
 
 Per-asset risk (0–100) decays exponentially (half life
 `inventory.risk_half_life_seconds`, default 30 min).
@@ -20,7 +35,7 @@ import logging
 import math
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from typing import Any, Callable, Optional
 
 from engine.device_tracker import normalize_mac
@@ -49,6 +64,8 @@ _TYPE_BY_VENDOR = {
 _TYPE_BY_PORT = {9100: "printer", 631: "printer", 554: "camera", 8554: "camera", 5000: "nas", 5001: "nas"}
 
 VALID_STATUSES = ("trusted", "known", "new", "unknown", "suspicious", "malicious", "blocked")
+VALID_FLAGS_SETTABLE = ("bridge",)   # inventory flags a user / API may set with set_flag()
+LOCAL_ZONES = ("lan", "foreign_private")
 
 EXPORT_FIELDS = ("ip", "mac", "hostname", "vendor", "device_type", "zone", "role", "status", "expected",
                  "first_seen", "last_seen", "packets_in", "packets_out", "bytes_in", "bytes_out", "alerts",
@@ -80,7 +97,9 @@ class Inventory:
         self._learning_period = float(cfg_get(config, "inventory.learning_period_seconds", 300))
         self._half_life = max(60.0, float(cfg_get(config, "inventory.risk_half_life_seconds", 1800)))
         self._max_wan = int(cfg_get(config, "inventory.max_wan_assets", 1000))
+        self._max_foreign = int(cfg_get(config, "inventory.max_foreign_assets", 256))
         self._active_window = float(cfg_get(config, "inventory.active_window_seconds", 300))
+        self._subnet_cap = int(cfg_get(config, "inventory.unexpected_subnet_max_per_minute", 6))
         trusted = cfg_get(config, "network.trusted_subnets", []) or []
         self._trusted_net = NetClassifier(trusted) if trusted else None
         self.reset()
@@ -96,6 +115,12 @@ class Inventory:
             self.known: dict[str, dict] = {}             # ip or mac -> known device cfg
             self.blocked: set[str] = set()
             self._dirty: set[str] = set()
+            self._evicted: set[str] = set()
+            self._zone_count: Counter = Counter()
+            self._local: set[str] = set()                 # lan + foreign_private asset IPs
+            self._gw_spoofers: set[str] = set()           # MACs that tried to rebind the gateway
+            self._subnet_sent: dict[str, float] = {}      # UNEXPECTED_SUBNET key -> last signal ts
+            self._subnet_times: deque = deque()           # signal times (rate cap, packet time)
             self._learning_until = time.time() + self._learning_period
             self._learning_announced = self._learning_period <= 0
             self._load_known_devices()
@@ -115,7 +140,7 @@ class Inventory:
                           hostname=d.get("name") or d.get("hostname") or "",
                           device_type=d.get("type") or d.get("device_type") or "",
                           trusted=bool(d.get("trusted", False)), role=d.get("role"),
-                          source="config")
+                          source="config", bridge=bool(d.get("bridge", False)))
 
     @property
     def learning(self) -> bool:
@@ -124,9 +149,23 @@ class Inventory:
     def learning_remaining(self) -> float:
         return max(0.0, self._learning_until - time.time())
 
-    def end_learning(self) -> None:
+    def end_learning(self, announce: bool = True) -> None:
         with self._lock:
             self._learning_until = time.time() - 0.001
+            if not announce:
+                self._learning_announced = True
+
+    def restart_learning(self, seconds: Optional[float] = None) -> float:
+        """Start a new learning period (default: the configured length). Returns its length."""
+        period = self._learning_period if seconds is None else max(0.0, float(seconds))
+        with self._lock:
+            self._learning_until = time.time() + period
+            self._learning_announced = period <= 0
+        return period
+
+    @property
+    def learning_period(self) -> float:
+        return self._learning_period
 
     def poll_learning_end(self) -> Optional[int]:
         """Returns number of learned devices once, when the learning period has just ended."""
@@ -134,26 +173,59 @@ class Inventory:
             return None
         self._learning_announced = True
         with self._lock:
-            return sum(1 for a in self.assets.values() if a["zone"] == "lan" and a.get("expected"))
+            return sum(1 for ip in self._local if self.assets[ip]["zone"] == "lan" and self.assets[ip].get("expected"))
 
     # ------------------------------------------------------------------ assets
-    def _new_asset(self, ip: str, ts: float) -> dict:
+    def _new_asset(self, ip: str, ts: float, source: str = "") -> dict:
         zone = self.net.zone(ip)
-        foreign = self.net.is_foreign_private(ip)
-        role = "gateway" if ip == self.net.gateway else ("device" if zone == "lan" or foreign else "external")
+        role = "gateway" if ip == self.net.gateway else ("device" if zone in LOCAL_ZONES else "external")
         a = {
             "ip": ip, "mac": "", "hostname": "", "vendor": "",
             "device_type": "router" if role == "gateway" else ("external" if role == "external" else ""),
-            "zone": "lan" if (zone == "lan" or foreign) else "wan", "role": role,
+            "zone": zone, "role": role,
             "status": "unknown", "expected": role == "gateway",
             "first_seen": ts, "last_seen": ts,
             "packets_in": 0, "packets_out": 0, "bytes_in": 0, "bytes_out": 0,
             "alerts": 0, "risk": 0.0, "top_ports": [], "geo": {}, "notes": "", "flags": [],
             "_ports": Counter(), "_risk_ts": ts, "_manual": None, "_active": False,
-            "_trusted": False, "_seen_src": False,
+            "_trusted": False, "_seen_src": False, "_source": source,
         }
+        old = self.assets.get(ip)
+        if old is not None:
+            self._uncount(old)
         self.assets[ip] = a
+        self._zone_count[zone] += 1
+        if zone in LOCAL_ZONES:
+            self._local.add(ip)
         return a
+
+    def _uncount(self, a: dict) -> None:
+        z = a["zone"]
+        self._zone_count[z] -= 1
+        if self._zone_count[z] <= 0:
+            del self._zone_count[z]
+        self._local.discard(a["ip"])
+
+    def _drop(self, ip: str) -> None:
+        a = self.assets.pop(ip, None)
+        if a is not None:
+            self._uncount(a)
+            self._dirty.discard(ip)
+            self._evicted.add(ip)
+
+    def _room_for(self, zone: str) -> bool:
+        """Hard ceiling between eviction passes: 2× the configured cap for WAN / foreign assets."""
+        if zone == "wan":
+            return self._zone_count.get("wan", 0) < 2 * self._max_wan
+        if zone == "foreign_private":
+            return self._zone_count.get("foreign_private", 0) < 2 * self._max_foreign
+        return True
+
+    @staticmethod
+    def _persistable(a: dict) -> bool:
+        if a["zone"] == "lan":
+            return True
+        return bool(a["alerts"] or a["flags"] or a["_manual"] or a["expected"])
 
     def _get(self, ip: str, ts: float) -> dict:
         a = self.assets.get(ip)
@@ -163,18 +235,22 @@ class Inventory:
 
     def register(self, ip: Optional[str] = None, mac: Optional[str] = None, hostname: str = "",
                  device_type: str = "", trusted: bool = False, role: Optional[str] = None,
-                 source: str = "api") -> Optional[dict]:
+                 source: str = "api", bridge: bool = False) -> Optional[dict]:
         mac = normalize_mac(mac)
         with self._lock:
             rec = {"ip": ip, "mac": mac, "hostname": hostname, "device_type": device_type,
-                   "trusted": trusted, "role": role, "source": source}
+                   "trusted": trusted, "role": role, "source": source, "bridge": bridge}
             if mac:
                 self.known[mac] = rec
             if not ip:
                 return None
             self.known[ip] = rec
-            a = self._get(ip, time.time())
+            a = self.assets.get(ip)
+            if a is None:
+                a = self._new_asset(ip, time.time(), source="simulation" if source == "simulation" else "")
             a["expected"] = True
+            if bridge:
+                self._flag(a, "bridge")
             a["_trusted"] = a["_trusted"] or trusted
             if mac:
                 a["mac"] = mac
@@ -191,8 +267,9 @@ class Inventory:
             return a
 
     def handle_lease(self, ip: str, mac: Optional[str], hostname: str = "", ts: Optional[float] = None,
-                     lease_seconds: float = 86400) -> tuple[dict, bool]:
-        """Record a DHCP lease. Returns (lease, is_new_mac)."""
+                     lease_seconds: float = 86400, source: str = "") -> tuple[dict, bool]:
+        """Record a DHCP lease. Returns (lease, is_new_mac). source="simulation" tags
+        leases that come from the simulator."""
         ts = ts or time.time()
         mac = normalize_mac(mac)
         with self._lock:
@@ -202,8 +279,12 @@ class Inventory:
                      "hostname": hostname or (prev or {}).get("hostname") or "",
                      "lease_start": ts if not prev or prev.get("mac") != mac else prev["lease_start"],
                      "lease_expires": ts + float(lease_seconds or 86400)}
+            if source:
+                lease["source"] = source
             self.leases[ip] = lease
-            a = self._get(ip, ts)
+            a = self.assets.get(ip)
+            if a is None:
+                a = self._new_asset(ip, ts, source=source)
             a["expected"] = True
             if lease["hostname"]:
                 a["hostname"] = lease["hostname"]
@@ -236,50 +317,86 @@ class Inventory:
         port = int(pkt.get("dst_port") or 0)
         sigs: list[Signal] = []
         net = self.net
+        pcap = pkt.get("source") == "pcap"
+        sim_src = "simulation" if pkt.get("sim") else ""
         with self._lock:
             if src and not net.is_special(src):
                 a = self.assets.get(src)
                 if a is None:
-                    a = self._new_asset(src, ts)
-                a["last_seen"] = ts
-                a["packets_out"] += 1
-                a["bytes_out"] += size
-                if port and port < 49152:
-                    pc = a["_ports"]
-                    if port in pc or len(pc) < 64:
-                        pc[port] += 1
-                if not a["_seen_src"]:
-                    a["_seen_src"] = True
-                    self._dirty.add(src)
-                    if a["zone"] == "lan" and a["role"] != "gateway":
-                        sigs.extend(self._first_seen(a, pkt, ts))
-                if a["zone"] == "lan":
-                    if pkt.get("protocol") == "ARP":
-                        sigs.extend(self._arp(pkt, ts))
-                    else:
-                        mac = pkt.get("src_mac")
-                        if mac and mac != a["mac"]:
-                            mac = normalize_mac(mac)
+                    zone = net.zone(src)
+                    a = self._new_asset(src, ts, sim_src) if self._room_for(zone) else None
+                    if a is None and zone == "foreign_private":
+                        sigs.extend(self._unexpected_subnet(src, pkt, ts, None))
+                if a is not None:
+                    a["last_seen"] = ts
+                    a["packets_out"] += 1
+                    a["bytes_out"] += size
+                    if port and port < 49152:
+                        pc = a["_ports"]
+                        if port in pc or len(pc) < 64:
+                            pc[port] += 1
+                    zone = a["zone"]
+                    if not a["_seen_src"]:
+                        a["_seen_src"] = True
+                        self._dirty.add(src)
+                        if zone in LOCAL_ZONES and a["role"] != "gateway" and not pcap:
+                            sigs.extend(self._first_seen(a, pkt, ts))
+                    if zone in LOCAL_ZONES:
+                        if pkt.get("protocol") == "ARP":
+                            sigs.extend(self._arp(pkt, ts, learn=not pcap))
+                        elif not pcap:
+                            mac = pkt.get("src_mac")
                             if mac and mac != a["mac"]:
-                                sigs.extend(self._mac_observed(a, mac, ts))
-                    if a["role"] != "gateway" and net.is_foreign_private(src) and not self._trusted(src):
-                        if "unexpected_subnet" not in a["flags"]:
-                            a["flags"].append("unexpected_subnet")
-                        sigs.append(Signal("UNEXPECTED_SUBNET", 78, key=f"subnet:{src}",
-                                           detail=f"{src} is outside your home network(s) "
-                                                  f"{', '.join(str(n) for n in net.home_networks)}"))
+                                mac = normalize_mac(mac)
+                                if mac and mac != a["mac"]:
+                                    sigs.extend(self._mac_observed(a, mac, ts))
+                        if zone == "foreign_private" and a["role"] != "gateway":
+                            sigs.extend(self._unexpected_subnet(src, pkt, ts, a))
             if dst and not net.is_special(dst):
                 b = self.assets.get(dst)
-                if b is None:
-                    b = self._new_asset(dst, ts)
-                b["last_seen"] = ts
-                b["packets_in"] += 1
-                b["bytes_in"] += size
-                if port and port < 49152:
-                    pc = b["_ports"]
-                    if port in pc or len(pc) < 64:
-                        pc[port] += 1
+                if b is None and self._room_for(net.zone(dst)):
+                    b = self._new_asset(dst, ts, sim_src)
+                if b is not None:
+                    b["last_seen"] = ts
+                    b["packets_in"] += 1
+                    b["bytes_in"] += size
+                    if port and port < 49152:
+                        pc = b["_ports"]
+                        if port in pc or len(pc) < 64:
+                            pc[port] += 1
         return sigs
+
+    def _unexpected_subnet(self, src: str, pkt: dict, ts: float, a: Optional[dict]) -> list[Signal]:
+        """UNEXPECTED_SUBNET, keyed per source MAC (when known) or per /24, rate-capped."""
+        if self._trusted(src):
+            return []
+        if a is not None and "unexpected_subnet" not in a["flags"]:
+            a["flags"].append("unexpected_subnet")
+            self._dirty.add(src)
+        mac = normalize_mac(pkt.get("src_mac"))
+        gw_mac = self.arp_bindings.get(self.net.gateway, (None,))[0]
+        if mac and mac != gw_mac:
+            key = f"subnet:mac:{mac}"
+        else:
+            key = "subnet:" + (src.rsplit(".", 1)[0] + ".0/24" if "." in src else src)
+        last = self._subnet_sent.get(key)
+        if last is not None and abs(ts - last) < 60:
+            return []
+        q = self._subnet_times
+        while q and q[0] < ts - 60:
+            q.popleft()
+        if len(q) >= self._subnet_cap:
+            return []
+        q.append(ts)
+        self._subnet_sent[key] = ts
+        if len(self._subnet_sent) > 4096:
+            for k in [k for k, t in self._subnet_sent.items() if ts - t > 120]:
+                del self._subnet_sent[k]
+        nets = ", ".join(str(n) for n in self.net.home_networks)
+        who = f" (MAC {mac})" if mac else ""
+        return [Signal("UNEXPECTED_SUBNET", 78, key=key,
+                       detail=f"{src}{who} is outside your home network(s) {nets}",
+                       data={"group": key.split(":", 1)[1]})]
 
     def _trusted(self, ip: str) -> bool:
         return bool(self._trusted_net and self._trusted_net.is_lan(ip))
@@ -340,7 +457,20 @@ class Inventory:
         self._dirty.add(ip)
         return sigs
 
-    def _arp(self, pkt: dict, ts: float) -> list[Signal]:
+    def _is_bridge(self, mac: str, ips) -> bool:
+        """A device the user marked as a bridge / Wi-Fi extender (MAC-NAT answers ARP for others)."""
+        k = self.known.get(mac)
+        if k and k.get("bridge"):
+            return True
+        for ip in ips:
+            a = self.assets.get(ip)
+            if a is not None and "bridge" in a["flags"] and a["mac"] == mac:
+                return True
+        owner = self.mac_to_ip.get(mac)
+        a = self.assets.get(owner) if owner else None
+        return bool(a is not None and "bridge" in a["flags"])
+
+    def _arp(self, pkt: dict, ts: float, learn: bool = True) -> list[Signal]:
         psrc = pkt.get("src_ip")
         hw = normalize_mac(pkt.get("src_mac"))
         if not psrc or not hw or not self.net.is_lan(psrc):
@@ -350,14 +480,17 @@ class Inventory:
         binding = self.arp_bindings.get(psrc)
         impostor_ip = self.mac_to_ip.get(hw) or next(
             (ip for ip, b in self.arp_bindings.items() if b[0] == hw and ip != psrc), None)
+        is_gw = psrc == self.net.gateway
         if binding and binding[0] != hw:
             lease = self.leases.get(psrc)
             if lease and lease.get("mac") == hw:
-                self.arp_bindings[psrc] = (hw, ts)
+                if learn:
+                    self.arp_bindings[psrc] = (hw, ts)
             else:
-                is_gw = psrc == self.net.gateway
                 who = f"{impostor_ip} ({hw})" if impostor_ip else hw
                 what = "your router (the gateway)" if is_gw else psrc
+                if is_gw:
+                    self._gw_spoofers.add(hw)
                 sigs.append(Signal(
                     "ARP_SPOOFING", 97 if is_gw else 90, key=f"arp:{hw}",
                     detail=f"{who} claimed to be {what}, whose real MAC is {binding[0]}",
@@ -369,26 +502,47 @@ class Inventory:
                 if impostor_ip and impostor_ip in self.assets:
                     self._flag(self.assets[impostor_ip], "arp_spoofer")
         elif not binding:
+            if learn:
+                self.arp_bindings[psrc] = (hw, ts)
+                a = self.assets.get(psrc)
+                if a is not None and not a["mac"]:
+                    a["mac"] = hw
+                    a["vendor"] = vendor_for(hw)
+                    if not a["device_type"]:
+                        a["device_type"] = _TYPE_BY_VENDOR.get(a["vendor"], "")
+                    self._dirty.add(psrc)
+        elif learn:
             self.arp_bindings[psrc] = (hw, ts)
-            a = self.assets.get(psrc)
-            if a is not None and not a["mac"]:
-                a["mac"] = hw
-                a["vendor"] = vendor_for(hw)
-                if not a["device_type"]:
-                    a["device_type"] = _TYPE_BY_VENDOR.get(a["vendor"], "")
-                self._dirty.add(psrc)
-        else:
-            self.arp_bindings[psrc] = (hw, ts)
+        if not learn:
+            return sigs
         claims = self.mac_claims.setdefault(hw, {})
         claims[psrc] = ts
         for ip in [ip for ip, t in claims.items() if ts - t > 120]:
             claims.pop(ip, None)
-        if len(claims) >= 3 and not sigs:
-            sigs.append(Signal("ARP_SPOOFING", 88, key=f"arp:{hw}",
+        if len(claims) >= 3 and not sigs and not self._is_bridge(hw, claims):
+            # One MAC answering for several IPs is normal for Wi-Fi extenders / MAC-NAT
+            # bridges, so on its own it only contributes (55). Paired with an attempt to
+            # rebind the gateway it is a real man-in-the-middle (88).
+            gw_pair = hw in self._gw_spoofers
+            sigs.append(Signal("ARP_SPOOFING", 88 if gw_pair else 55, key=f"arp:{hw}",
                                detail=f"MAC {hw} answered ARP for {len(claims)} different addresses "
-                                      f"({', '.join(sorted(claims)[:5])})",
-                               src=impostor_ip or psrc))
+                                      f"({', '.join(sorted(claims)[:5])})"
+                                      + ("" if gw_pair else " — normal for a Wi-Fi extender or bridge"),
+                               src=impostor_ip or psrc, data={"claims": len(claims), "gateway_rebind": gw_pair}))
         return sigs
+
+    def set_flag(self, ip: str, flag: str, value: bool = True) -> dict:
+        """Set or clear a user-settable inventory flag (currently only "bridge")."""
+        if flag not in VALID_FLAGS_SETTABLE:
+            raise ValueError(f"invalid flag '{flag}' (settable: {', '.join(VALID_FLAGS_SETTABLE)})")
+        with self._lock:
+            a = self._get(ip, time.time())
+            if value:
+                self._flag(a, flag)
+            elif flag in a["flags"]:
+                a["flags"].remove(flag)
+                self._dirty.add(ip)
+            return self.export(a)
 
     def _flag(self, a: dict, flag: str) -> None:
         if flag not in a["flags"]:
@@ -486,7 +640,7 @@ class Inventory:
             return "malicious"
         if risk >= 40 or any(f in flags for f in ("rogue", "arp_spoofer", "unexpected_subnet", "compromised")):
             return "suspicious"
-        if a["zone"] == "lan":
+        if a["zone"] in LOCAL_ZONES:
             if a["_trusted"]:
                 return "trusted"
             if a["expected"] or a["role"] == "gateway":
@@ -503,7 +657,7 @@ class Inventory:
         out["expected"] = bool(a["expected"])
         out["flags"] = list(a["flags"])
         out["top_ports"] = [p for p, _ in a["_ports"].most_common(5)]
-        if not out["device_type"] and a["zone"] == "lan":
+        if not out["device_type"] and a["zone"] in LOCAL_ZONES:
             for p in out["top_ports"]:
                 if p in _TYPE_BY_PORT:
                     out["device_type"] = _TYPE_BY_PORT[p]
@@ -536,20 +690,56 @@ class Inventory:
             return f"your router ({ip})"
         return ip
 
-    def table(self) -> list[dict]:
-        now = time.time()
-        with self._lock:
-            rows = [self.export(a, now) for a in self.assets.values()]
-
-        def keyfn(r):
+    @staticmethod
+    def _sort_key(r: dict):
+        z = r["zone"]
+        if z in LOCAL_ZONES:
             try:
                 ipkey = tuple(int(x) for x in r["ip"].split("."))
             except ValueError:
                 ipkey = (999,)
-            return (0 if r["zone"] == "lan" else 1, -r["risk"] if r["zone"] == "wan" else 0,
-                    ipkey if r["zone"] == "lan" else (-(r["packets_in"] + r["packets_out"]),))
-        rows.sort(key=keyfn)
+            return (0 if z == "lan" else 1, 0, ipkey)
+        return (2, -r["risk"], (-(r["packets_in"] + r["packets_out"]),))
+
+    def table(self, limit: Optional[int] = None) -> list[dict]:
+        """All assets: LAN first (by IP), then foreign-private, then WAN by risk and traffic.
+
+        limit=N returns every LAN / foreign-private asset plus only the top N WAN assets
+        (ranked by decayed risk, then bytes) — cheap enough for a live push."""
+        now = time.time()
+        with self._lock:
+            if limit is None:
+                rows = [self.export(a, now) for a in self.assets.values()]
+            else:
+                n = max(0, int(limit))
+                rows = [self.export(self.assets[ip], now) for ip in self._local]
+                if n:
+                    wan = [a for a in self.assets.values() if a["zone"] == "wan"]
+                    if len(wan) > n:
+                        import heapq
+                        wan = heapq.nlargest(n, wan, key=lambda a: (self._decayed(a, now) if a["risk"] else 0.0,
+                                                                    a["bytes_in"] + a["bytes_out"]))
+                    rows.extend(self.export(a, now) for a in wan)
+        rows.sort(key=self._sort_key)
         return rows
+
+    def counts(self) -> dict:
+        """O(local assets) summary for live stats: totals per zone and unexpected LAN devices."""
+        with self._lock:
+            zc = self._zone_count
+            return {"total": len(self.assets), "lan": zc.get("lan", 0), "wan": zc.get("wan", 0),
+                    "foreign_private": zc.get("foreign_private", 0), "unexpected": self._unexpected_count()}
+
+    def _is_unexpected(self, a: dict, now: float) -> bool:
+        if a["role"] == "gateway":
+            return False
+        st = self._status(a, self._decayed(a, now) if a["risk"] else 0.0)
+        return bool((not a["expected"] and a["_seen_src"] and st not in ("trusted", "known"))
+                    or st in ("suspicious", "malicious"))
+
+    def _unexpected_count(self) -> int:
+        now = time.time()
+        return sum(1 for ip in self._local if self._is_unexpected(self.assets[ip], now))
 
     def lease_list(self) -> list[dict]:
         with self._lock:
@@ -558,16 +748,8 @@ class Inventory:
     def unexpected_assets(self) -> list[dict]:
         now = time.time()
         with self._lock:
-            out = []
-            for a in self.assets.values():
-                if a["zone"] != "lan" or a["role"] == "gateway":
-                    continue
-                r = self._decayed(a, now)
-                st = self._status(a, r)
-                if (not a["expected"] and a["_seen_src"] and st not in ("trusted", "known")) \
-                        or st in ("suspicious", "malicious") and a["zone"] == "lan":
-                    out.append(self.export(a, now))
-            return out
+            return [self.export(self.assets[ip], now) for ip in self._local
+                    if self._is_unexpected(self.assets[ip], now)]
 
     def max_risk(self) -> tuple[float, Optional[str]]:
         now = time.time()
@@ -583,34 +765,56 @@ class Inventory:
 
     # ------------------------------------------------------------------ persistence
     def dirty_snapshot(self) -> dict[str, dict]:
+        """Changed assets worth persisting: every LAN asset, and WAN / foreign-private assets
+        with alerts, flags, a manual status or a block. Boring internet hosts stay in memory."""
         with self._lock:
             out = {}
             for ip in self._dirty:
                 a = self.assets.get(ip)
-                if a:
+                if a and (self._persistable(a) or ip in self.blocked):
                     d = {k: v for k, v in a.items() if not k.startswith("_")}
                     d["_ports"] = dict(a["_ports"])
                     d["_risk_ts"] = a["_risk_ts"]
                     d["_manual"] = a["_manual"]
                     d["_trusted"] = a["_trusted"]
                     d["_seen_src"] = a["_seen_src"]
+                    d["source"] = a["_source"]
                     out[ip] = d
             self._dirty.clear()
+            return out
+
+    def take_evicted(self) -> list[str]:
+        """IPs dropped from memory since the last call (to delete from the DB)."""
+        with self._lock:
+            out = list(self._evicted)
+            self._evicted.clear()
             return out
 
     def mark_all_dirty(self) -> None:
         with self._lock:
             self._dirty.update(self.assets.keys())
 
-    def load(self, rows: list[dict], leases: Optional[list] = None, blocked: Optional[list] = None) -> None:
+    def load(self, rows: list[dict], leases: Optional[list] = None, blocked: Optional[list] = None,
+             skip_simulation: bool = False) -> dict:
+        """Restore persisted assets / leases / blocks. skip_simulation=True ignores every row
+        tagged source="simulation" (live mode). Returns {"assets", "leases", "skipped"}."""
+        n_assets = n_leases = skipped = 0
         with self._lock:
             for d in rows:
                 ip = d.get("ip")
                 if not ip:
                     continue
-                a = self._new_asset(ip, float(d.get("first_seen") or time.time()))
+                if skip_simulation and d.get("source") == "simulation":
+                    skipped += 1
+                    continue
+                zone = self.net.zone(ip)
+                if self.net.is_special(ip):
+                    continue
+                if zone != "lan" and not self._persistable_row(d):
+                    continue
+                a = self._new_asset(ip, float(d.get("first_seen") or time.time()), d.get("source") or "")
                 for k in EXPORT_FIELDS:
-                    if k in d and k not in ("status", "top_ports"):
+                    if k in d and k not in ("status", "top_ports", "zone"):
                         a[k] = d[k]
                 a["_ports"] = Counter({int(k): v for k, v in (d.get("_ports") or {}).items()})
                 a["_risk_ts"] = float(d.get("_risk_ts") or a["last_seen"])
@@ -620,28 +824,52 @@ class Inventory:
                 if a["mac"] and a["expected"]:
                     self.mac_to_ip.setdefault(a["mac"], ip)
                     self.arp_bindings.setdefault(ip, (a["mac"], a["last_seen"]))
+                n_assets += 1
             for l in leases or []:
-                if l.get("ip"):
-                    self.leases[l["ip"]] = l
-                    if l.get("mac"):
-                        self.mac_to_ip[l["mac"]] = l["ip"]
+                if not l.get("ip"):
+                    continue
+                if skip_simulation and l.get("source") == "simulation":
+                    skipped += 1
+                    continue
+                self.leases[l["ip"]] = l
+                if l.get("mac"):
+                    self.mac_to_ip[l["mac"]] = l["ip"]
+                n_leases += 1
             for ip in blocked or []:
                 self.blocked.add(ip)
             self._load_known_devices()
+        return {"assets": n_assets, "leases": n_leases, "skipped": skipped}
+
+    @staticmethod
+    def _persistable_row(d: dict) -> bool:
+        return bool(d.get("alerts") or d.get("flags") or d.get("_manual") or d.get("expected"))
 
     def evict(self) -> int:
-        """Drop the least-recently-seen uninteresting WAN assets above max_wan_assets."""
+        """Keep WAN assets ≤ inventory.max_wan_assets and foreign-private assets ≤
+        inventory.max_foreign_assets. Uninteresting assets (no alerts, flags, manual status
+        or block, negligible risk) go first, least recently seen first; if that is not
+        enough, the least recently seen of the rest (never manual / blocked ones) follow.
+        Evicted IPs are queued for DB deletion (take_evicted())."""
+        n = 0
         with self._lock:
-            wan = [a for a in self.assets.values() if a["zone"] == "wan"]
-            excess = len(wan) - self._max_wan
-            if excess <= 0:
-                return 0
             now = time.time()
-            boring = [a for a in wan if a["alerts"] == 0 and not a["_manual"] and a["ip"] not in self.blocked
-                      and self._decayed(a, now) < 5 and not a["flags"]]
-            boring.sort(key=lambda a: a["last_seen"])
-            n = 0
-            for a in boring[:excess]:
-                self.assets.pop(a["ip"], None)
-                n += 1
-            return n
+            for zone, cap in (("wan", self._max_wan), ("foreign_private", self._max_foreign)):
+                excess = self._zone_count.get(zone, 0) - cap
+                if excess <= 0:
+                    continue
+                pool = [a for a in self.assets.values() if a["zone"] == zone
+                        and not a["_manual"] and a["ip"] not in self.blocked]
+                boring = [a for a in pool if a["alerts"] == 0 and not a["flags"]
+                          and (not a["risk"] or self._decayed(a, now) < 5)]
+                boring.sort(key=lambda a: a["last_seen"])
+                victims = boring[:excess]
+                if len(victims) < excess:
+                    chosen = {a["ip"] for a in victims}
+                    rest = sorted((a for a in pool if a["ip"] not in chosen), key=lambda a: a["last_seen"])
+                    victims += rest[: excess - len(victims)]
+                for a in victims:
+                    self._drop(a["ip"])
+                    n += 1
+            for k in [k for k, t in self._subnet_sent.items() if now - t > 3600 and t <= now]:
+                del self._subnet_sent[k]
+        return n

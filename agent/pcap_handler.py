@@ -122,7 +122,8 @@ def export_pcap_bytes(engine: "ThreatEngine", from_ts: float, to_ts: float, limi
 
 
 def export_pcap(engine: "ThreatEngine", from_ts: float, to_ts: float, out_dir: str, limit: int = 5000) -> str:
-    """Legacy API: write the export to ``out_dir`` and return the file path."""
+    """Write the export to ``out_dir`` (``pcap.export_dir``; used by ``GET /api/pcap/export?save=1``)
+    and return the file path."""
     data, n = export_pcap_bytes(engine, from_ts, to_ts, limit)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     out_path = os.path.join(out_dir, f"homeguard_{int(from_ts)}_{int(to_ts)}.pcap")
@@ -164,6 +165,9 @@ def import_pcap_file(path: str, engine: "ThreatEngine", max_packets: int = 200_0
         if not feat:
             skipped += 1
             continue
+        # Imported traffic is historical and may come from another network: tag it so the engine skips
+        # inventory learning / ARP rebinding for it (contract §1 packet field ``source``).
+        feat["source"] = "pcap"
         res = engine.process_packet(feat)
         total += 1
         first_ts = feat["timestamp"] if first_ts is None else first_ts

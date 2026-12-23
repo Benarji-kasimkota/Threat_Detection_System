@@ -73,7 +73,11 @@
         } catch (e) { HG.ui.toast({ kind: 'err', title: 'Reset failed', text: e.message }); }
       }
 
+      // Reset wipes the database, so it is a demo-only control: the server answers 409 in live mode (R-10).
+      const isLive = () => String((S.stats && S.stats.mode) || '').toLowerCase() === 'live';
+      let shownLive = isLive();
       function renderControls() {
+        shownLive = isLive();
         const bl = (S.sim && S.sim.baseline) || {};
         const running = !!(S.sim && S.sim.scenario && S.sim.scenario.running);
         const rate = h('input', { type: 'range', min: '1', max: '100', step: '1', value: String(Math.round(+bl.rate || 8)), 'aria-label': 'Baseline packets per second', style: { width: '160px' } });
@@ -89,7 +93,7 @@
           h('div', { class: 'hint' }, bl.packets_sent !== undefined ? `${U.num(bl.packets_sent)} baseline packets · ${U.num(bl.events_sent || 0)} router events` : ''),
           h('span', { class: 'spacer' }),
           running ? h('button', { class: 'btn danger', onclick: stop }, icon('stop', 'sm'), 'Stop scenario') : null,
-          h('button', { class: 'btn', onclick: reset, title: 'Wipe alerts, incidents, events and the IP table' }, icon('refresh', 'sm'), 'Reset demo')));
+          shownLive ? null : h('button', { class: 'btn', onclick: reset, title: 'Wipe alerts, incidents, events and the IP table' }, icon('refresh', 'sm'), 'Reset demo')));
       }
 
       function renderCards() {
@@ -196,6 +200,7 @@
       ctx.on(['scenarios'], () => { renderCards(); renderMission(); });
       ctx.on(['run', 'reset'], U.throttle(renderMission, 250));
       ctx.on(['sim'], U.throttle(() => { renderControls(); renderCards(); }, 500));
+      ctx.on(['stats'], () => { if (isLive() !== shownLive) renderControls(); });
       ctx.interval(tick, 250);
       ctx.dispose(() => { if (mapObj) mapObj.destroy(); });
     },

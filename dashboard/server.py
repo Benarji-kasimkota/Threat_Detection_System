@@ -91,6 +91,60 @@ def cfg_get(cfg: dict, dotted: str, default: Any = None) -> Any:
     return default if node is None else node
 
 
+DEFAULT_DB = "logs.db"          # config.yaml's database.path: the live database
+DEFAULT_SIM_DB = "logs-sim.db"  # simulate mode's own database, so demo data never shows up in live mode (R-2)
+
+
+def resolve_db_path(cfg: dict) -> str:
+    """Pick (and write back into ``cfg``) the database for this run's mode.
+
+    Live mode uses ``database.path``. Simulate mode uses ``database.sim_path`` if set, else
+    ``logs-sim.db`` when ``database.path`` is still the shipped default; a custom ``database.path``
+    (or ``run.py --db``) is an explicit choice and is used as given in either mode.
+    """
+    db = cfg.get("database")
+    if not isinstance(db, dict):
+        db = cfg["database"] = {}
+    path = str(db.get("path") or DEFAULT_DB)
+    if db.get("_resolved"):  # already decided (run.py resolves before the app starts)
+        return path
+    if bool(cfg_get(cfg, "network.simulate", True)) and not db.get("_explicit"):
+        if db.get("sim_path"):
+            path = str(db["sim_path"])
+        elif Path(path).name == DEFAULT_DB and Path(path).parent == Path("."):
+            path = DEFAULT_SIM_DB
+    db.pop("_explicit", None)
+    db["path"] = path
+    db["_resolved"] = True
+    return path
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = str(host or "").strip().strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def insecure_no_auth_allowed(cfg: dict) -> bool:
+    return bool(cfg_get(cfg, "dashboard.insecure_no_auth", False))
+
+
+def _enforce_bind_policy(cfg: dict) -> None:
+    """R-18: refuse to start on a non-loopback dashboard.host with auth off (run.py checks this too)."""
+    host = str(cfg_get(cfg, "dashboard.host", "127.0.0.1"))
+    auth_on = bool(cfg_get(cfg, "auth.enabled", False))
+    if not auth_on and not _is_loopback_host(host) and not insecure_no_auth_allowed(cfg):
+        msg = (f"Refusing to start: dashboard.host is {host} with auth disabled, so anyone on the network could "
+               f"control HomeGuard. Enable auth (python -m dashboard.auth prints a password hash), or set "
+               f"dashboard.insecure_no_auth: true if you really mean it.")
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+
 _LOG_FILES: set[str] = set()
 
 
@@ -121,6 +175,11 @@ def setup_logging(config: dict) -> None:
 
 def _json_dumps(obj: Any) -> str:
     return json.dumps(obj, default=str, separators=(",", ":"))
+
+
+def _ws_msg(mtype: str, data: Any) -> str:
+    """Serialised WS message. Call it inside asyncio.to_thread for big payloads (R-22: ips, topology, snapshot)."""
+    return _json_dumps({"type": mtype, "data": data})
 
 
 # ===========================================================================
@@ -207,15 +266,21 @@ class WSHub:
             c.put(text)
 
     def publish(self, mtype: str, data: Any) -> None:
+        """Small messages only: serialises on the event loop. Big ones go through ``publish_text``."""
         if self.clients:
-            self._deliver(_json_dumps({"type": mtype, "data": data}))
+            self._deliver(_ws_msg(mtype, data))
+
+    def publish_text(self, text: str) -> None:
+        """Deliver an already-serialised message (built off the event loop with ``_ws_msg``)."""
+        if self.clients:
+            self._deliver(text)
 
     def publish_threadsafe(self, mtype: str, data: Any) -> None:
         loop = self.loop
         if loop is None or loop.is_closed() or not self.clients:
             return
         try:
-            text = _json_dumps({"type": mtype, "data": data})
+            text = _ws_msg(mtype, data)
             loop.call_soon_threadsafe(self._deliver, text)
         except RuntimeError:  # loop closing during shutdown
             pass
@@ -268,7 +333,7 @@ class Runtime:
         from engine.threat_engine import ThreatEngine
 
         cfg = self.config
-        self.notifier = Notifier(cfg)
+        self.notifier = Notifier(cfg, on_delivered=self._mark_notified)
         self.engine = ThreatEngine(cfg, alert_callback=self.on_alert, event_callback=self.on_event,
                                    incident_callback=self.on_incident)
         if self.simulate:
@@ -296,11 +361,19 @@ class Runtime:
                          ("capture", lambda: self.capture and self.capture.stop()),
                          ("syslog", lambda: self.syslog and self.syslog.stop()),
                          ("engine", lambda: self.engine and self.engine.shutdown()),
-                         ("notifier", lambda: self.notifier and self.notifier.close())):
+                         ("notifier", lambda: self.notifier and self.notifier.close()),
+                         ("auth", lambda: self.auth.close())):
             try:
                 fn()
             except Exception:  # noqa: BLE001
                 logger.exception("Error stopping %s", name)
+
+    def _mark_notified(self, alert_id) -> None:
+        """Notifier callback after a successful email/webhook. Uses ``engine.mark_notified`` when the engine
+        offers it (requested from Core; a no-op until then)."""
+        fn = getattr(self.engine, "mark_notified", None)
+        if callable(fn):
+            fn(alert_id)
 
     def _capture_error(self, msg: str) -> None:
         if self.engine is not None:
@@ -486,12 +559,50 @@ async def _call(fn: Callable, *args, **kw):
     return await asyncio.to_thread(fn, *args, **kw)
 
 
-async def _body(request: Request) -> dict:
-    raw = await request.body()
+MAX_BODY = 65536          # JSON bodies of API POSTs
+MAX_LOGIN_BODY = 4096     # POST /login (form or JSON), read before anyone is authenticated
+PCAP_IMPORT_PATHS = ("/pcap/import", "/api/pcap/import")  # keep their own pcap.max_upload_mb limit
+
+
+def _body_limit(path: str) -> Optional[int]:
+    if path in PCAP_IMPORT_PATHS:
+        return None
+    return MAX_LOGIN_BODY if path == "/login" else MAX_BODY
+
+
+def _declared_length(request) -> Optional[int]:
+    clen = request.headers.get("content-length")
+    if clen is None:
+        return None
+    clen = clen.strip()
+    if not clen.isdigit():
+        raise HTTPException(status_code=400, detail="invalid Content-Length")
+    return int(clen)
+
+
+async def _read_capped(request: Request, limit: int) -> bytes:
+    """Read the request body, refusing it (413) as soon as it is known to exceed ``limit`` bytes (R-7).
+
+    A declared Content-Length over the limit is refused before reading; otherwise the stream is read
+    with a running cap, so a chunked or lying client cannot make the server buffer more than ``limit``.
+    """
+    n = _declared_length(request)
+    if n is not None and n > limit:
+        raise HTTPException(status_code=413, detail=f"request body too large (limit {limit} bytes)")
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > limit:
+            raise HTTPException(status_code=413, detail=f"request body too large (limit {limit} bytes)")
+    raw = bytes(buf)
+    request._body = raw  # lets request.form() / request.body() reuse what was read
+    return raw
+
+
+async def _body(request: Request, limit: int = MAX_BODY) -> dict:
+    raw = await _read_capped(request, limit)
     if not raw or not raw.strip():
         return {}
-    if len(raw) > 65536:
-        raise HTTPException(status_code=413, detail="request body too large")
     try:
         data = json.loads(raw)
     except ValueError:
@@ -499,6 +610,16 @@ async def _body(request: Request) -> dict:
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="request body must be a JSON object")
     return data
+
+
+MAX_ROW_ID = 2 ** 63 - 1  # SQLite INTEGER range
+
+
+def _row_id(value: int, what: str) -> int:
+    """BUG-5: ids outside SQLite's INTEGER range cannot exist — answer 404 instead of overflowing."""
+    if value < 1 or value > MAX_ROW_ID:
+        raise HTTPException(status_code=404, detail=f"{what} {str(value)[:24]} not found")
+    return value
 
 
 def _valid_ip(ip: str) -> str:
@@ -593,6 +714,8 @@ def create_app(config: Optional[dict] = None, config_path: Optional[str] = None)
     async def lifespan(app: FastAPI):
         cfg = resolve_config()
         setup_logging(cfg)
+        resolve_db_path(cfg)
+        _enforce_bind_policy(cfg)
         rt = Runtime(cfg)
         app.state.rt = rt
         app.state.auth = rt.auth
@@ -600,7 +723,8 @@ def create_app(config: Optional[dict] = None, config_path: Optional[str] = None)
         _configure_hosts(app, cfg)
         STATIC_DIR.mkdir(parents=True, exist_ok=True)
         host = str(cfg_get(cfg, "dashboard.host", "127.0.0.1"))
-        if not rt.auth.enabled and host not in ("127.0.0.1", "localhost", "::1"):
+        app.state.insecure_no_auth = insecure_no_auth_allowed(cfg)
+        if not rt.auth.enabled and not _is_loopback_host(host):
             logger.warning("Dashboard host is %s with auth DISABLED — anyone on the network can control HomeGuard. "
                            "Enable auth (see config.yaml) before exposing it.", host)
         await _call(rt.start)
@@ -627,6 +751,7 @@ def create_app(config: Optional[dict] = None, config_path: Optional[str] = None)
     app.state.auth = AuthManager(config or {}) if config is not None else None
     app.state.allowed_hosts = None
     app.state.cors_origins = set()
+    app.state.insecure_no_auth = bool(config is not None and insecure_no_auth_allowed(config))
 
     cors = list(cfg_get(config or {}, "dashboard.cors_origins", []) or []) if config is not None else []
     if config is None:
@@ -634,6 +759,7 @@ def create_app(config: Optional[dict] = None, config_path: Optional[str] = None)
             cors = list(cfg_get(load_config(config_path), "dashboard.cors_origins", []) or [])
         except Exception:  # noqa: BLE001
             cors = []
+    cors = _clean_cors(cors)
     if cors:
         from fastapi.middleware.cors import CORSMiddleware
         app.add_middleware(CORSMiddleware, allow_origins=cors, allow_credentials=True,
@@ -646,6 +772,21 @@ def create_app(config: Optional[dict] = None, config_path: Optional[str] = None)
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
     return app
+
+
+def _clean_cors(origins: list) -> list:
+    """R-19: only exact origins. A wildcard would let any web page drive the API with the user's cookie."""
+    out = []
+    for o in origins:
+        o = str(o or "").strip().rstrip("/")
+        if not o:
+            continue
+        if "*" in o or o == "null":
+            logger.error("dashboard.cors_origins: ignoring %r — wildcards and 'null' are not allowed; list exact "
+                         "origins such as http://192.168.1.5:3000", o)
+            continue
+        out.append(o)
+    return out
 
 
 def _configure_hosts(app: FastAPI, cfg: dict) -> None:
@@ -688,14 +829,39 @@ def _origin_ok(app: FastAPI, origin: Optional[str], host_header: str) -> bool:
         return False
 
 
+def _local_access_ok(conn) -> bool:
+    """R-18: with auth off, refuse connections that arrived on a non-loopback address — this also covers
+    ``uvicorn dashboard.server:app --host 0.0.0.0``, where the bind address never reaches the config."""
+    auth = getattr(conn.app.state, "auth", None)
+    if auth is None or auth.enabled or getattr(conn.app.state, "insecure_no_auth", False):
+        return True
+    server = conn.scope.get("server")
+    if not server or not server[0]:
+        return True
+    try:
+        return ipaddress.ip_address(str(server[0])).is_loopback
+    except ValueError:  # not an IP (test client, unix socket): nothing to judge
+        return True
+
+
 def _install_middleware(app: FastAPI) -> None:
     @app.middleware("http")
     async def guard(request: Request, call_next):
         host = request.headers.get("host", "")
+        if not _local_access_ok(request):
+            return JSONResponse({"error": "dashboard auth is disabled, so HomeGuard only answers on loopback "
+                                          "(enable auth to use it from other devices)"}, status_code=403)
         if not _host_ok(app, host):  # DNS-rebinding protection
             return JSONResponse({"error": "host not allowed (add it to dashboard.allowed_hosts)"}, status_code=400)
         if request.method not in SAFE_METHODS and not _origin_ok(app, request.headers.get("origin"), host):
             return JSONResponse({"error": "cross-origin request blocked"}, status_code=403)
+        limit = _body_limit(request.url.path) if request.method not in SAFE_METHODS else None
+        if limit is not None:  # R-7: refuse a declared-oversize body before routing, auth or any read
+            clen = (request.headers.get("content-length") or "").strip()
+            if clen and (not clen.isdigit() or int(clen) > limit):
+                return JSONResponse({"error": f"request body too large (limit {limit} bytes)"
+                                     if clen.isdigit() else "invalid Content-Length"},
+                                    status_code=413 if clen.isdigit() else 400)
         if request.url.path in ("/api/docs", "/api/openapi.json") and not is_authenticated(request):
             return JSONResponse({"error": "Authentication required"}, status_code=401)
         response = await call_next(request)
@@ -748,20 +914,34 @@ async def _ticker(rt: Runtime) -> None:
             if not rt.hub.clients:
                 rt._last_pkt_count = int(getattr(rt.engine, "_packet_count", rt._last_pkt_count))
                 continue
-            stats, risk, packets = await _call(rt.tick_data)
-            rt.hub.publish("stats", {"stats": stats, "risk": risk})
-            if packets:
-                rt.hub.publish("packets", packets)
-            if tick % 3 == 0:
-                rt.hub.publish("ips", await _call(rt.engine.get_ip_table))
-            if tick % 5 == 0:
-                rt.hub.publish("topology", await _call(rt.topology))
+            for text in await _call(_tick_messages, rt, tick):  # built and serialised off the event loop
+                rt.hub.publish_text(text)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
             logger.exception("ticker failed")
         if loop.time() - next_t > 5:  # fell far behind (suspended host): resync
             next_t = loop.time()
+
+
+def _tick_messages(rt: Runtime, tick: int) -> list[str]:
+    stats, risk, packets = rt.tick_data()
+    out = [_ws_msg("stats", {"stats": stats, "risk": risk})]
+    if packets:
+        out.append(_ws_msg("packets", packets))
+    if tick % 3 == 0:
+        out.append(_ws_msg("ips", rt.engine.get_ip_table()))
+    if tick % 5 == 0:
+        out.append(_ws_msg("topology", rt.topology()))
+    return out
+
+
+def _ips_msg(rt: Runtime) -> str:
+    return _ws_msg("ips", rt.engine.get_ip_table())
+
+
+def _snapshot_msg(rt: Runtime) -> str:
+    return _ws_msg("snapshot", rt.snapshot())
 
 
 async def _autorun(rt: Runtime, scenario: str) -> None:
@@ -818,9 +998,10 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
         as_json = "application/json" in ctype or not _wants_html(request)
         nxt = "/"
         if "application/json" in ctype:
-            data = await _body(request)
+            data = await _body(request, MAX_LOGIN_BODY)
             password = data.get("password", "")
         else:
+            await _read_capped(request, MAX_LOGIN_BODY)
             form = await request.form(max_files=0, max_fields=10)
             password = form.get("password", "")
             nxt = _safe_next(str(form.get("next") or "/"))
@@ -828,7 +1009,8 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
         if not auth.enabled:
             return JSONResponse({"ok": True, "auth_enabled": False}) if as_json else RedirectResponse(nxt, 303)
         ua = request.headers.get("user-agent", "")
-        wait = auth.locked_out(ip)
+        # R-8: the attempt is counted before bcrypt runs, so N concurrent guesses cannot all be evaluated.
+        wait, n = auth.begin_attempt(ip)
         if wait:
             await _call(rt.emit_login_event, "login_blocked", ip, request.scope.get("server"), "medium",
                         f"Dashboard login locked out for {ip} (too many failed attempts)", ua)
@@ -840,7 +1022,7 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
                 if request.headers.get("sec-fetch-mode") == "navigate" else \
                 HTMLResponse(f"<!DOCTYPE html><title>HomeGuard</title><p>{msg}. <a href='/login'>Back</a></p>",
                              status_code=429, headers=headers)
-        ok = await _call(auth.check_password, password)
+        ok = await asyncio.get_running_loop().run_in_executor(auth.executor, auth.check_password, password)
         if ok:
             auth.clear_failures(ip)
             token = auth.create_session(ip)
@@ -849,7 +1031,6 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
             resp = JSONResponse({"ok": True}) if as_json else RedirectResponse(nxt, 303)
             resp.set_cookie(COOKIE_NAME, token, **auth.cookie_kwargs(request))
             return resp
-        n = auth.record_failure(ip)
         await _call(rt.emit_login_event, "login_failed", ip, request.scope.get("server"), "low",
                     f"Failed dashboard login from {ip} ({n} in the last {int(auth.window)} s)", ua)
         if as_json:
@@ -946,7 +1127,7 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
 
     async def _after_ip_action(rt: Runtime, action: str, ip: str, asset: dict) -> None:
         rt.hub.publish("response", {"action": action, "ip": ip, "asset": asset, "ts": time.time()})
-        rt.hub.publish("ips", await _call(rt.engine.get_ip_table))
+        rt.hub.publish_text(await _call(_ips_msg, rt))
 
     @api.post("/api/ips/{ip}/status")
     async def ip_status(request: Request, ip: str):
@@ -1001,6 +1182,7 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
 
     @api.get("/api/alerts/{alert_id}")
     async def alert_detail(request: Request, alert_id: int):
+        _row_id(alert_id, "alert")
         a = await _call(_rt(request).engine.get_alert, alert_id)
         if a is None:
             raise HTTPException(404, f"alert {alert_id} not found")
@@ -1015,6 +1197,7 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
 
     @api.get("/api/incidents/{incident_id}")
     async def incident_detail(request: Request, incident_id: int):
+        _row_id(incident_id, "incident")
         inc = await _call(_rt(request).engine.get_incident, incident_id)
         if inc is None:
             raise HTTPException(404, f"incident {incident_id} not found")
@@ -1023,6 +1206,7 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
     @api.post("/api/incidents/{incident_id}")
     async def incident_update(request: Request, incident_id: int):
         rt = _rt(request)
+        _row_id(incident_id, "incident")
         data = await _body(request)
         status = _text(data, "status", 20).lower() or None
         note = _text(data, "note", 2000) or None
@@ -1179,15 +1363,22 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
         rt = _rt(request)
         sim = _sim(rt)
         data = await _body(request)
-        enabled = data.get("enabled", True)
+        if "enabled" not in data:  # an empty body must not silently switch the baseline on
+            raise HTTPException(400, "send 'enabled': true or false (and optionally 'rate')")
+        enabled = data["enabled"]
         if not isinstance(enabled, bool):
             raise HTTPException(400, "'enabled' must be true or false")
         rate = data.get("rate")
         if rate is not None:
+            if isinstance(rate, bool) or not isinstance(rate, (int, float, str)):
+                raise HTTPException(400, "'rate' must be a positive number")
             try:
-                rate = max(0.5, min(float(rate), 500.0))
+                rate = float(rate)
             except (TypeError, ValueError):
-                raise HTTPException(400, "'rate' must be a number") from None
+                raise HTTPException(400, "'rate' must be a positive number") from None
+            if rate != rate or rate in (float("inf"), float("-inf")) or rate <= 0:  # NaN / ±inf / ≤ 0
+                raise HTTPException(400, "'rate' must be a positive number")
+            rate = max(0.5, min(rate, 500.0))
         if enabled:
             res = await _call(sim.start_baseline, rate if rate is not None else sim.status()["baseline"]["rate"])
         else:
@@ -1197,6 +1388,8 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
     @api.post("/api/system/reset")
     async def system_reset(request: Request):
         rt = _rt(request)
+        if not rt.simulate:  # R-10: reset wipes the database; never on a live monitor
+            raise HTTPException(409, "reset is only available in simulation mode (it would erase live data)")
 
         def do_reset() -> dict:
             baseline_on = False
@@ -1214,9 +1407,9 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
             return {"ok": True, "baseline_restarted": baseline_on, "epoch": getattr(rt.engine, "epoch", None)}
 
         res = await _call(do_reset)
-        snap = await _call(rt.snapshot)
+        snap = await _call(_snapshot_msg, rt)
         rt.hub.publish("reset", {"ts": time.time()})
-        rt.hub.publish("snapshot", snap)
+        rt.hub.publish_text(snap)
         return res
 
     # report
@@ -1297,14 +1490,26 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
                 pass
 
     async def _pcap_export(request: Request, from_ts: Optional[float] = None, to_ts: Optional[float] = None,
-                           limit: int = Query(5000, ge=1, le=50_000)):
-        from agent.pcap_handler import export_pcap_bytes
+                           limit: int = Query(5000, ge=1, le=50_000), save: bool = False):
+        from agent.pcap_handler import export_pcap, export_pcap_bytes
         rt = _rt(request)
         now = time.time()
         to_ts = to_ts if to_ts is not None else now
         from_ts = from_ts if from_ts is not None else to_ts - 3600
         if from_ts > to_ts:
             raise HTTPException(400, "from_ts must be <= to_ts")
+        if save:  # keep a copy on this machine, in pcap.export_dir, instead of downloading it
+            out_dir = Path(str(cfg_get(rt.config, "pcap.export_dir", "data/pcap_exports")))
+            out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+            try:
+                path = await _call(export_pcap, rt.engine, from_ts, to_ts, str(out_dir), limit)
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except RuntimeError as exc:
+                raise HTTPException(501, str(exc)) from None
+            except OSError as exc:
+                raise HTTPException(500, f"could not write to pcap.export_dir ({type(exc).__name__})") from None
+            return {"ok": True, "path": path, "bytes": os.path.getsize(path)}
         try:
             data, n = await _call(export_pcap_bytes, rt.engine, from_ts, to_ts, limit)
         except ValueError as exc:
@@ -1370,7 +1575,8 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
         if rt is None or rt.engine is None:
             await ws.close(code=1013)
             return
-        if not _host_ok(ws.app, host) or not _origin_ok(ws.app, ws.headers.get("origin"), host):
+        if not _local_access_ok(ws) or not _host_ok(ws.app, host) or \
+                not _origin_ok(ws.app, ws.headers.get("origin"), host):
             await ws.close(code=4403)
             return
         token = ws.cookies.get(COOKIE_NAME)
@@ -1379,12 +1585,12 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
             return
         client = WSClient(ws, rt.hub.queue_size, token if rt.auth.enabled else None)
         try:
-            snap = await _call(rt.snapshot)
+            snap = await _call(_snapshot_msg, rt)
         except Exception:  # noqa: BLE001
             logger.exception("snapshot failed")
             await ws.close(code=1011)
             return
-        client.put(_json_dumps({"type": "snapshot", "data": snap}))
+        client.put(snap)
         rt.hub.add(client)
         try:
             while True:
@@ -1404,7 +1610,7 @@ def _install_routes(app: FastAPI) -> None:  # noqa: C901 - one place for the who
                 if kind == "ping":
                     client.put(_json_dumps({"type": "pong", "data": {"ts": time.time()}}))
                 elif kind == "snapshot":  # client asks for a full refresh (e.g. after a tab was hidden)
-                    client.put(_json_dumps({"type": "snapshot", "data": await _call(rt.snapshot)}))
+                    client.put(await _call(_snapshot_msg, rt))
                 if rt.auth.enabled and not rt.auth.verify(token):  # logged out / expired meanwhile
                     await ws.close(code=4401)
                     break

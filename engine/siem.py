@@ -84,7 +84,8 @@ def parse_query(q: str) -> tuple[list[str], list[Any]]:
                 continue
             clause = "(" + " OR ".join(clause_parts) + ")"
         if neg:
-            clause = f"NOT ({clause})"
+            # NULL-safe: "-ip:X" keeps rows whose ip columns are NULL (they don't involve X)
+            clause = f"NOT COALESCE({clause}, 0)"
         clauses.append(clause)
         params.extend(p)
     return clauses, params
@@ -169,6 +170,7 @@ class SIEM:
             "action": ev["action"], "src_ip": ev["src_ip"], "dst_ip": ev["dst_ip"],
             "src_port": ev["src_port"], "dst_port": ev["dst_port"], "protocol": ev["protocol"],
             "message": ev["message"], "tags": json.dumps(ev["tags"]), "data": data_json,
+            "created_at": time.time(),
         })
         return {k: ev[k] for k in ("id", "ts", "source", "category", "severity", "action", "src_ip",
                                     "dst_ip", "src_port", "dst_port", "protocol", "message", "tags", "data")}
@@ -177,6 +179,7 @@ class SIEM:
     def row_to_event(r: dict) -> dict:
         r = dict(r)
         r.pop("sev_rank", None)
+        r.pop("created_at", None)
         for k, default in (("tags", []), ("data", {})):
             try:
                 r[k] = json.loads(r.get(k) or ("[]" if k == "tags" else "{}"))

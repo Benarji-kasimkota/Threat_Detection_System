@@ -5,7 +5,13 @@ merges them into the live Blocklist.
 Feeds (free, no API key):
   - Feodo Tracker : botnet C2 IPs
   - Spamhaus DROP : hijacked / criminal IP ranges (CIDR)
-  - URLhaus       : malware-hosting hosts (domains / IPs)
+  - URLhaus       : malware URLs — only URLs whose host is a bare IP address
+                    become IP blocks. URL *hostnames* are not turned into domain
+                    blocks: most are compromised sites or shared hosting (GitHub,
+                    Discord, Google Drive, Dropbox, S3, CloudFront …) where one bad
+                    URL does not make the whole domain malicious. Domain blocks from
+                    any feed also skip the built-in shared-hosting allowlist
+                    (engine.blocklist.SHARED_HOSTING_DOMAINS).
 
 Network failures are expected (offline homes, sandboxes, captive portals):
 they are logged at INFO/DEBUG and never raise, never block startup.
@@ -125,12 +131,17 @@ class BlocklistUpdater:
             elif kind == "cidr":
                 added += self._bl.add_network(line.split(";")[0].strip())
             elif kind == "url":
-                host = urlparse(line).hostname
+                try:
+                    host = urlparse(line).hostname
+                except ValueError:
+                    continue
                 if not host:
                     continue
                 try:
                     ipaddress.ip_address(host)
-                    added += self._bl.add_ip(host)
                 except ValueError:
-                    added += self._bl.add_domain(host)
+                    continue            # a hostname: never a domain block (see module docstring)
+                added += self._bl.add_ip(host)
+            elif kind == "domain":
+                added += self._bl.add_domain(line)   # shared-hosting domains are refused
         return added

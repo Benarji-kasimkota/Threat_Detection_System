@@ -11,7 +11,13 @@ generic JSON) for HomeGuard alerts.
   webhooks) when ``notifications.notify_simulated`` is true (default false), so
   a demo never emails you about synthetic attacks. Desktop toasts follow
   ``notifications.desktop_simulated`` (default true).
-* ``email.max_per_hour`` (default 30) caps outgoing mail during an alert storm.
+* ``email.max_per_hour`` (default 30) caps outgoing mail during an alert storm,
+  and every webhook endpoint has its own ``max_per_hour`` (default 60).
+* At most ``notifications.max_queue`` (default 200) notifications wait for a
+  worker; beyond that new ones are dropped and counted (``stats.dropped``), so
+  an alert storm with a dead SMTP server cannot grow memory without bound.
+* Webhook URLs are secrets (they embed tokens): logs name the endpoint, the HTTP
+  status and the exception type, never the URL.
 * Desktop notifications fail quietly (and switch themselves off) on headless
   machines or when ``plyer`` is not installed.
 
@@ -69,8 +75,12 @@ def _is_simulated(alert: dict) -> bool:
     return bool(isinstance(det, dict) and det.get("sim"))
 
 
+class NotifyError(RuntimeError):
+    """A delivery failure whose message is safe to log (no URLs or credentials)."""
+
+
 class Notifier:
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, on_delivered=None):
         cfg = config or {}
         notif = cfg.get("notifications", {}) or {}
         email = cfg.get("email", {}) or {}
@@ -118,6 +128,7 @@ class Notifier:
         self._webhooks_enabled = bool(hooks.get("enabled", False))
         self._endpoints: list[dict] = [e for e in (hooks.get("endpoints") or []) if isinstance(e, dict)
                                        and e.get("url") and "YOUR" not in str(e.get("url"))]
+        self._hook_sent_at: list[deque] = [deque() for _ in self._endpoints]
         if self._webhooks_enabled and not self._endpoints:
             logger.warning("Webhooks enabled but no real endpoint URLs configured — disabling webhooks")
             self._webhooks_enabled = False
@@ -125,8 +136,11 @@ class Notifier:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="HGNotify")
         self._lock = threading.Lock()
         self._closed = False
+        self._max_queue = max(1, int(notif.get("max_queue", 200)))
+        self._pending = 0
+        self._on_delivered = on_delivered
         self.stats = {"handled": 0, "desktop": 0, "email": 0, "webhook": 0, "failed": 0, "skipped_sim": 0,
-                      "rate_limited": 0}
+                      "rate_limited": 0, "dropped": 0}
 
     # ------------------------------------------------------------------
     def status(self) -> dict:
@@ -134,11 +148,13 @@ class Notifier:
             "desktop": {"enabled": self._desktop_enabled, "min_severity": self._desktop_min},
             "email": {"enabled": self._email_enabled, "min_severity": self._email_min, "max_per_hour": self._email_cap},
             "webhooks": {"enabled": self._webhooks_enabled,
-                         "endpoints": [{"name": e.get("name") or e.get("type", "generic"),
+                         "endpoints": [{"name": self._ep_name(e),
                                         "type": e.get("type", "generic"),
-                                        "min_severity": str(e.get("min_severity", "HIGH")).upper()}
+                                        "min_severity": str(e.get("min_severity", "HIGH")).upper(),
+                                        "max_per_hour": self._ep_cap(e)}
                                        for e in self._endpoints]},
             "notify_simulated": self._notify_simulated,
+            "max_queue": self._max_queue, "pending": self._pending,
             "stats": dict(self.stats),
         }
 
@@ -160,8 +176,12 @@ class Notifier:
             if self._email_enabled and sev_rank(sev) >= sev_rank(self._email_min):
                 self._submit(self._send_email, alert)
             if self._webhooks_enabled:
-                for ep in self._endpoints:
+                for i, ep in enumerate(self._endpoints):
                     if sev_rank(sev) >= sev_rank(ep.get("min_severity", "HIGH")):
+                        if not self._hook_allowed(i, ep):
+                            with self._lock:
+                                self.stats["rate_limited"] += 1
+                            continue
                         self._submit(self._send_webhook, ep, alert)
         except Exception:  # noqa: BLE001
             logger.debug("notifier.handle_alert failed", exc_info=True)
@@ -171,17 +191,69 @@ class Notifier:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _submit(self, fn, *args) -> None:
+        with self._lock:
+            if self._pending >= self._max_queue:  # R-14: bounded backlog — drop and count
+                self.stats["dropped"] += 1
+                if self.stats["dropped"] in (1, 10, 100) or self.stats["dropped"] % 1000 == 0:
+                    logger.warning("Notification backlog full (%d waiting) — %d notifications dropped so far",
+                                   self._pending, self.stats["dropped"])
+                return
+            self._pending += 1
         try:
-            self._pool.submit(self._guard, fn, *args)
+            fut = self._pool.submit(self._guard, fn, *args)
         except RuntimeError:  # pool already shut down
-            pass
+            with self._lock:
+                self._pending -= 1
+            return
+        fut.add_done_callback(self._done)
+
+    def _done(self, _fut) -> None:
+        with self._lock:
+            self._pending = max(0, self._pending - 1)
 
     def _guard(self, fn, *args) -> None:
+        channel = fn.__name__.replace("_send_", "")
         try:
             fn(*args)
-        except Exception as exc:  # noqa: BLE001
-            self.stats["failed"] += 1
-            logger.warning("Notification via %s failed: %s", fn.__name__.replace("_send_", ""), exc)
+        except NotifyError as exc:
+            with self._lock:
+                self.stats["failed"] += 1
+            logger.warning("Notification via %s failed: %s", channel, exc)
+        except Exception as exc:  # noqa: BLE001 - message may embed a URL or credentials: log the type only
+            with self._lock:
+                self.stats["failed"] += 1
+            logger.warning("Notification via %s failed (%s)", channel, type(exc).__name__)
+
+    def _delivered(self, alert: dict) -> None:
+        cb = self._on_delivered
+        if cb is None or alert.get("id") is None:
+            return
+        try:
+            cb(alert["id"])
+        except Exception:  # noqa: BLE001
+            logger.debug("on_delivered callback failed", exc_info=True)
+
+    @staticmethod
+    def _ep_name(ep: dict) -> str:
+        return str(ep.get("name") or ep.get("type") or "generic")[:60]
+
+    @staticmethod
+    def _ep_cap(ep: dict) -> int:
+        try:
+            return max(1, int(ep.get("max_per_hour", 60)))
+        except (TypeError, ValueError):
+            return 60
+
+    def _hook_allowed(self, i: int, ep: dict) -> bool:
+        now = time.time()
+        with self._lock:
+            q = self._hook_sent_at[i]
+            while q and now - q[0] > 3600:
+                q.popleft()
+            if len(q) >= self._ep_cap(ep):
+                return False
+            q.append(now)
+            return True
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -256,20 +328,35 @@ class Notifier:
                     s.starttls()
                     s.login(self._sender, self._password)
                     s.send_message(msg)
-        except smtplib.SMTPAuthenticationError as exc:
-            raise RuntimeError("SMTP authentication failed — check email.sender/password") from exc
-        self.stats["email"] += 1
+        except smtplib.SMTPAuthenticationError:
+            raise NotifyError("SMTP authentication failed — check email.sender/password") from None
+        except (smtplib.SMTPException, OSError) as exc:
+            raise NotifyError(f"SMTP delivery to {self._smtp_host}:{self._smtp_port} failed "
+                              f"({type(exc).__name__})") from None
+        with self._lock:
+            self.stats["email"] += 1
         logger.info("Email alert sent for alert %s", alert.get("id"))
+        self._delivered(alert)
 
     # ------------------------------------------------------------------
     def _send_webhook(self, ep: dict, alert: dict) -> None:
         import requests  # imported lazily: only needed when webhooks are on
 
         kind = str(ep.get("type", "generic")).lower()
+        name = self._ep_name(ep)
         payload = {"slack": self._slack, "discord": self._discord, "teams": self._teams}.get(kind, self._generic)(alert)
-        requests.post(ep["url"], json=payload, timeout=10).raise_for_status()
-        self.stats["webhook"] += 1
-        logger.info("Webhook '%s' notified for alert %s", ep.get("name", kind), alert.get("id"))
+        try:
+            resp = requests.post(ep["url"], json=payload, timeout=10)
+            resp.raise_for_status()
+        except requests.HTTPError as exc:  # R-13: never log the URL (it carries the webhook token)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            raise NotifyError(f"webhook '{name}' answered HTTP {status}") from None
+        except Exception as exc:  # noqa: BLE001 - connection errors repeat the URL in their message
+            raise NotifyError(f"webhook '{name}' unreachable ({type(exc).__name__})") from None
+        with self._lock:
+            self.stats["webhook"] += 1
+        logger.info("Webhook '%s' notified for alert %s", name, alert.get("id"))
+        self._delivered(alert)
 
     def _fields(self, alert: dict) -> list[tuple[str, str]]:
         geo = alert.get("geo_country") or ""

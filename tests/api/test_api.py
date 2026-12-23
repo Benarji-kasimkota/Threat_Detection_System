@@ -353,14 +353,16 @@ def test_live_mode_sim_endpoints_409(make_client):
     assert ev["total"] >= 1
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-5: an id larger than SQLite INTEGER (e.g. /api/alerts/99999999999999999999999)"
-                                       " raises OverflowError → HTTP 500 instead of 404/400")
-@pytest.mark.parametrize("path", ["/api/alerts/99999999999999999999999", "/api/incidents/99999999999999999999999"])
+# BUG-5 regression (an id larger than SQLite INTEGER used to raise OverflowError → HTTP 500)
+@pytest.mark.parametrize("path", ["/api/alerts/99999999999999999999999", "/api/incidents/99999999999999999999999",
+                                  "/api/alerts/9223372036854775808", "/api/alerts/0", "/api/incidents/-1"])
 def test_huge_ids_are_not_500(make_client, path):
     from fastapi.testclient import TestClient
     c = make_client()
     raw = TestClient(c.app, raise_server_exceptions=False)
     assert raw.get(path).status_code in (400, 404)
+    if path.startswith("/api/incidents/"):
+        assert raw.post(path, json={"note": "x"}).status_code in (400, 404)
 
 
 def test_no_500_on_odd_queries(client):

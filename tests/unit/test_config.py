@@ -23,11 +23,11 @@ def test_config_keys_are_read_somewhere(section):
     assert not dead, f"{section}: keys in config.yaml that no code reads: {dead}"
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-6: config.yaml dpi.exfil_size_threshold / dpi.exfil_port_whitelist are "
-                                       "read by nothing (the engine uses exfil_bytes_threshold / exfil_allowlist), so "
-                                       "editing them silently has no effect (also pcap.export_dir)")
-def test_dpi_and_pcap_config_keys_are_read():
-    dead = [f"{sec}.{k}" for sec in ("dpi", "pcap") for k in _keys(sec)
+# BUG-6: dpi.exfil_size_threshold / exfil_port_whitelist are wired into engine/dpi.py
+# (core) and pcap.export_dir into GET /api/pcap/export?save=1 (back-end).
+@pytest.mark.parametrize("section", ["dpi", "pcap"])
+def test_dpi_and_pcap_config_keys_are_read(section):
+    dead = [f"{section}.{k}" for k in _keys(section)
             if not re.search(rf"['\"]{re.escape(k)}['\"]|\.{re.escape(k)}\b", CODE)]
     assert not dead, dead
 

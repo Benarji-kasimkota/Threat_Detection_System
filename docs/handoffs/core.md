@@ -77,18 +77,18 @@ The alert threshold is 70. Severity bands: MEDIUM 70–84, HIGH 85–94, CRITICA
 | BRUTE_FORCE_SUCCESS | Auth success after ≥3 failures (one-shot) | 96 |
 | ROUTER_BRUTE_FORCE | ≥5 router or admin login failures in 300 s; success after ≥3 failures | 85+ / 96 |
 | DDOS_INDICATOR | ≥200 packets in 10 s to one target, plus either ≥20 sources with ≥50% flood-type packets, or one source sending ≥80% SYN or ICMP on ≤5 ports | 88+ |
-| C2_BEACONING | Outbound to a non-periodic-service port. Needs ≥6 intervals with mean ≥0.3 s; cv <0.06 (fewer than 10 intervals) or <0.10; and spread (max−min)/mean ≤0.5. | 78–88 |
+| C2_BEACONING | Outbound to a non-periodic-service, non-VPN/keepalive port (UDP/TCP 51820, 1194, 500, 4500, 41641, 123 excluded). Needs `beacon_min_intervals` intervals (config value, floor 3; 6 if unset) — **12 on port 443** (`beacon_min_intervals_443`) — with mean ≥0.3 s; cv <0.06 (fewer than 10 intervals) or <0.10; and spread (max−min)/mean ≤0.5. Repeats per pair back off 60 s → 15 min → 1 h → 4 h → 16 h → 24 h (`alert_dedup.backoff_start_seconds` / `backoff_max_seconds`). | 78–88 |
 | DNS_TUNNELING | Label >50 chars (72); high-entropy label (60); ≥15 suspicious subdomains of one base domain in 60 s (86+) | 60–96 |
-| DATA_EXFILTRATION | ≥25 MB out to one external host in 120 s **and** ≥5× the inbound volume (`dpi.exfil_*`; `exfil_allowlist`) | 82+ |
+| DATA_EXFILTRATION | ≥25 MB out to one external host in 120 s **and** ≥5× the inbound volume (`dpi.exfil_bytes_threshold`, `exfil_window`, `exfil_ratio`; `exfil_allowlist`). Contributing only: one outbound packet > `dpi.exfil_size_threshold` (5000 B) to a port not in `dpi.exfil_port_whitelist` (80, 443, 8080, 8443) | 82+ / 55 |
 | IOT_BOTNET | A LAN device sends Telnet 23/2323 to ≥5 hosts in 60 s | 88+ |
 | BLOCKLIST_IP_MATCH / BLOCKLIST_DOMAIN_MATCH | The WAN side of a flow is listed (IP or CIDR) / a DNS query matches a listed domain on a label boundary | 92 / 90 |
 | BLOCKED_IP_TRAFFIC | Traffic to or from an IP blocked through `block_ip` | 72 |
-| RISKY_SERVICE_PORT | An inbound, non-reply connection to Telnet, RDP, SMB, VNC, DB ports and similar. Dedup is per src→dst, so one alert per host pair, not per port. | 76 (82 Telnet) |
+| RISKY_SERVICE_PORT | An inbound (= from a **routable internet** source), non-reply connection to Telnet, RDP, SMB, VNC, DB ports and similar. Link-local, ULA, multicast and foreign-private sources are never "inbound". Dedup is per src→dst, so one alert per host pair, not per port. | 76 (82 Telnet) |
 | SUSPICIOUS_PORT | Known malware or backdoor ports | 80 |
 | NEW_DEVICE | First sighting of a LAN MAC/IP after the learning period (`inventory.learning_period_seconds`, 300 s), when it is not in `known_devices` | 72 |
 | ROGUE_DEVICE | MAC doesn't match its DHCP lease (86), or a cloned MAC of an active device (88) | 86–88 |
-| ARP_SPOOFING | IP→MAC binding changes for the gateway (97) or another host (90); one MAC claims ≥3 IPs in 120 s (88) | 88–97 |
-| UNEXPECTED_SUBNET | A private address outside `network.home_networks` and `trusted_subnets` | 78 |
+| ARP_SPOOFING | IP→MAC binding changes for the gateway (97) or another host (90). One MAC claiming ≥3 IPs in 120 s is **contributing only (55)** — Wi-Fi extenders do this — unless the same MAC also tried to rebind the gateway (88). Skipped entirely for assets flagged `bridge`. | 55–97 |
+| UNEXPECTED_SUBNET | An RFC1918 address outside `network.home_networks` and `trusted_subnets`. Keyed per source MAC (else per /24), at most `inventory.unexpected_subnet_max_per_minute` (6) signals a minute | 78 |
 | UPNP_PORT_OPENED | A UPnP mapping event; 88 if the port is risky | 74 / 88 |
 | Custom rules (`rules.yaml`) | TELNET_ACCESS 70, RDP_EXPOSURE 75, SMB_EXPOSURE 72, METASPLOIT_INDICATOR 90, IRC_C2 80, DATABASE_PORT_EXPOSED 74; contributing-only rules NTP_AMPLIFICATION 60 and ICMP_FLOOD 55 | as listed |
 | THREAT_INTEL_MATCH | An AsyncIntel verdict (only when intel is enabled) | from verdict |
@@ -164,3 +164,55 @@ Check scripts live in `/tmp/hgchk/`. Every run used a temp DB under `/tmp`.
 - **Testing:** the checks in `/tmp/hgchk/*.py` (`common.py`, `baseline.py`, `baseline_long.py`, `scenarios_fast.py`, `verify_rest.py`) can be ported into `tests/`. `run_scenario_fast` makes scenario tests deterministic and quick (<0.3 s each).
 - **Back-end:** `config.yaml` may add `network.home_networks`, `known_devices` and `inventory.learning_period_seconds`. None are required, since all have defaults.
 - **Back-end:** `dashboard/server.py` still calls `_engine._device_tracker.get_devices()` and `_engine._behavioral.get_profiles()`. Both shims work, but `get_ip_table()` and `get_behavioral_profiles()` are the supported calls.
+
+## 10. Fix round 2 (Principal Reviewer R-n / QA BUG-n)
+
+All items below are fixed; regression tests are in `tests/unit/test_core_fixes_round2.py` (30 tests).
+The QA xfails for BUG-1, BUG-2, BUG-3 and BUG-6 are removed and pass.
+
+| ID | Fix |
+|---|---|
+| **R-3** UNEXPECTED_SUBNET storm | Signal key is `subnet:mac:<mac>` when the source MAC is known (and is not the gateway's), else `subnet:<a.b.c>.0/24`; per-key 60 s cooldown plus a global cap of `inventory.unexpected_subnet_max_per_minute` (default 6). Foreign-private addresses get zone **`foreign_private`** in asset records and are capped at `inventory.max_foreign_assets` (default 256; hard ceiling 2× between eviction passes) and evicted like WAN. Incidents are indexed by correlation key (`_by_key` dict) instead of a linear scan; closed incidents are evicted from memory beyond the newest 500 or after 24 h (still readable from the DB through `get_incident`). |
+| **R-4** IPv6 | `NetClassifier`: fe80::/10, 169.254/16, fc00::/7 (unless listed in `home_networks`) and multicast are *special* (local scope, never assets, never WAN). `direction()` returns `inbound` only when the source is routable WAN (`is_routable_wan`); link-local / ULA / multicast / foreign-private → LAN is `internal`. `home_networks` accepts IPv6 prefixes (e.g. `fd12:3456:789a::/64`, a GUA /64). IPv4-mapped IPv6 is classified as its IPv4 address. |
+| **R-9 / R-17** unbounded growth | Evicted assets are deleted from the DB (`Inventory.take_evicted()` → `Storage.delete_assets`). Only LAN assets, and WAN / foreign-private assets with alerts, flags, a manual status or a block, are persisted. WAN (`max_wan_assets`) and foreign-private counts are capped; second-tier eviction (LRU, never manual/blocked) applies when uninteresting ones are not enough. Behavioural profiles are capped (`behavioral.max_profiles`, 5000; hard ceiling 2×), every per-detector window store is capped (`behavioral.max_tracked_keys` / `dpi.max_tracked_keys`, 20,000: expired windows pruned, otherwise new keys untracked), and the DDoS verdict (O(sources)) is re-evaluated at most every 0.5 s per target. `get_live_stats()` uses O(1) zone counters (+ an O(LAN) unexpected count) instead of building `table()` under the engine lock; new fields `assets_wan`, `assets_foreign_private`, `data_mode_mismatch`. |
+| **R-6** beacon false positives | VPN/keepalive ports excluded (51820, 1194, 500, 4500, 41641, 123 as source or destination); 12 intervals needed on 443; configured `beacon_min_intervals` used as is (floor 3); exponential back-off per pair (engine dedup, C2_BEACONING only). `c2_beacon` (14 check-ins every 2.5 s) and `apt_kill_chain` (14 check-ins every 1.5 s, total 66 s at speed 1) were extended so they still produce 12+ regular HTTPS intervals; both detect on the fast path and in real time at speed 1, 10 and 50. |
+| **R-12** extenders | One-MAC-many-IPs is a 55 contributing signal unless that MAC also tried to rebind the gateway (88). Flag `bridge` skips the rule. |
+| **R-5** URLhaus | URL hostnames never become domain blocks; only URLs whose host is an IP literal become IP blocks. `engine.blocklist.SHARED_HOSTING_DOMAINS` / `is_shared_hosting()` (GitHub, githubusercontent, Discord, Google Drive/Docs, Dropbox, OneDrive, S3/amazonaws, CloudFront, Akamai, Cloudflare pages/workers, Heroku, Netlify, Vercel, Firebase, pastebin, dynamic-DNS …): `Blocklist.add_domain()` refuses them unless `allow_shared=True` (only the user's local blocklist file passes that), and AsyncIntel domain verdicts for them are ignored. |
+| **R-16** learning | `learning_done` is stored in DB state; a restart on a populated DB does not learn again. New `engine.relearn(seconds=None)`. |
+| **R-2** (core half) | DB state `data_mode` = `"simulation"` or `"live"` (written at start-up from `network.simulate`). A live-mode engine opening a DB whose `data_mode` is `"simulation"` discards the stored inventory (asset rows, leases, gateway MAC), resets `learning_done`, logs a warning, writes a `system/data_mode_mismatch` SIEM event and sets `engine.data_mode_mismatch = True` (also in `get_live_stats()`). Alert / incident / event history is kept. Independently, assets created from `sim: True` packets, leases from events tagged `simulation`, and `register_device(..., source="simulation")` rows are tagged `source = "simulation"` and are skipped when loading in live mode. |
+| **R-11 / BUG-3** time | Retention purge uses wall-clock **insertion** time: new `created_at` columns on `packets` and `events` (migrated with ALTER TABLE; legacy NULL rows fall back to the packet / event time). Incident correlation uses the alert's packet time (`on_alert(..., ts=)`, stored as `_last_ts`); `created_at` / `updated_at` stay wall clock. Dedup cleanup measures staleness against the newest packet time seen (capped at wall + 60 s), so old-capture replays keep their dedup state. Packets with **`source == "pcap"`** update traffic counters but never learn devices, raise NEW_DEVICE, change a MAC or (re)bind ARP entries (spoof detection still runs read-only). |
+| **R-23** purge / cap | Purge finds the cut-off id by binary search on the primary key (ids follow insertion order) and deletes `WHERE id IN (SELECT id … LIMIT 5000)` per transaction, releasing the lock between chunks. Caps: `storage.max_packets` (2,000,000), `storage.max_events` (1,000,000), `storage.max_alerts` (200,000), read with defaults (no config.yaml change needed), enforced every 60 s; 0 = unlimited. |
+| **BUG-1** | Brute force: `auth_result` counts on client→server data packets (e.g. `PA`) when the source port is ≥1024 and not itself an auth port; SYN / new-flow counting still ignores replies. |
+| **BUG-2** | Negated SIEM terms are NULL-safe: `NOT COALESCE((…), 0)`, so `-ip:X` keeps IP-less rows. |
+| **BUG-5** (core half) | `get_alert`, `get_incident` (and `update_incident`) return `None` for ids outside 0…2⁶³−1 or non-integers. |
+| **BUG-6** | `dpi.exfil_size_threshold` (5000 B) and `dpi.exfil_port_whitelist` ([80, 443, 8080, 8443]) drive the contributing "large packet on a non-web port" signal (55). `behavioral.beacon_min_intervals` is no longer raised to 6. |
+
+### Before / after (reviewer repros in `/tmp/pe_review/`, same machine)
+
+| Check | Before | After |
+|---|---|---|
+| fp.py 1) IPv6 SSDP fe80 → ff02::c | 20 RISKY_SERVICE_PORT | **0** |
+| fp.py 2) WireGuard keepalive / 2b) HTTPS 30 s poll (12 SYNs) | 2 + 2 C2_BEACONING | **0 / 0** (only the expected NEW_DEVICE, learning is 0 there) |
+| fp.py 3) one MAC answering for 3 IPs | ARP_SPOOFING HIGH | **none** (55 contributing) |
+| fp.py 4) 20,000 spoofed packets (10.x + random WAN) | 231 s (86 pkt/s), 10,038 alerts, 11,039 assets in memory, 19,278 asset rows, 19,998 profiles, 10,038 dedup keys, get_live_stats 0.48 s | **1.8 s (~11k pkt/s), 2 alerts** (1 UNEXPECTED_SUBNET, 1 DDOS_INDICATOR), 1,257 assets in memory (1000 WAN + 256 foreign + LAN), 258 asset rows, 5,000 profiles, 2 dedup keys, get_live_stats **0.001 s**, get_ip_table 0.02 s |
+| perf2.py same-flow / random-src | 16,282 / 1,687 pkt/s | **21,507 / 7,401 pkt/s** |
+| simlive.py: live start on a sim DB | 9 assets, 7 leases, sim gateway MAC → ROGUE_DEVICE HIGH + ARP_SPOOFING CRITICAL on the first real packets | **0 assets, 0 leases**, no ROGUE/ARP alerts (history: the 6 sim alerts / 1 incident stay) |
+| Sustained 200,000 spoofed SYNs (own check) | — | 11,900 pkt/s, 7 alerts, 2,513 assets, all detector stores ≤ 20,000 keys, max RSS 369 MB |
+| Baseline 10 seeds × 40,000 packets | 0 alerts | **0 alerts** (with `beacon_min_intervals: 5` from config.yaml) |
+| Scenarios | 11/11 | **11/11** on the fast path (apt_kill_chain: one CRITICAL incident, 6 tactics) and in real time at speed 10; c2_beacon + apt_kill_chain also at speed 50, c2_beacon at speed 1 |
+| `pytest -q` | 314 passed, 6 xfailed | **388 passed, 0 xfailed** |
+
+### New / changed API for back-end and front-end
+
+- **Zone `foreign_private`** in asset records (`zone`: `lan | foreign_private | wan`) and in `get_top_talkers()` / rule `src_zone`/`dst_zone`. Back-end: `dashboard/server.py` topology code (`zone == "lan"` at ~L429/444) and `dashboard/report.py` (~L95) should treat `foreign_private` like `lan` for "devices on the network".
+- **`engine.get_ip_table(limit=None)`** — `limit=N` returns every LAN and foreign-private asset plus the top N WAN assets by decayed risk, then bytes. Use e.g. `get_ip_table(limit=200)` for the WS `ips` push; keep the full table for `GET /api/ips`.
+- **`engine.set_asset_flag(ip, "bridge", True|False)`** → asset dict. Raises `ValueError` for an invalid IP or a flag other than `bridge`. Also settable per device in `known_devices` with `bridge: true`. Suggested REST: `POST /api/ips/{ip}/flag {"flag":"bridge","value":true}`.
+- **`engine.relearn(seconds=None)`** → `{learning, learning_remaining_s}`; emits a `response/inventory/relearn` event.
+- **`engine.data_mode_mismatch`** (bool) and `get_live_stats()["data_mode_mismatch"]`; a `system` event `action=data_mode_mismatch` explains it. Back-end may show a banner.
+- **`get_live_stats()`** adds `assets_wan`, `assets_foreign_private`.
+- **Packet field `source`**: `pkt["source"] = "pcap"` marks imported packets (`agent/pcap_handler.py` already sets it; keep `timestamp` = capture time). Live capture leaves it unset (or `"live"`).
+- **`register_device(..., source="simulation", bridge=False)`** — the simulator passes `source="simulation"`.
+- **`Inventory.handle_lease(..., source="")`**; leases from events tagged `simulation` carry `"source": "simulation"`.
+- **`Blocklist.add_domain(domain, allow_shared=False)`**, `engine.blocklist.is_shared_hosting()`.
+- **SIEM events** gain a stored `created_at` column (not returned by search).
+- New optional config keys (all read with defaults): `inventory.max_foreign_assets` (256), `inventory.unexpected_subnet_max_per_minute` (6), `behavioral.beacon_min_intervals_443` (12), `behavioral.max_profiles` (5000), `behavioral.max_tracked_keys` (20000), `dpi.max_tracked_keys` (20000), `alert_dedup.backoff_start_seconds` (900), `alert_dedup.backoff_max_seconds` (86400), `storage.max_packets` (2,000,000), `storage.max_events` (1,000,000), `storage.max_alerts` (200,000).

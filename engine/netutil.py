@@ -27,6 +27,14 @@ COMMON_CLIENT_PORTS = frozenset({53, 80, 123, 443, 853, 993, 995, 465, 587, 5223
 # Ports whose traffic is periodic by design (NTP, DNS, mDNS, SSDP, DHCP).
 PERIODIC_SERVICE_PORTS = frozenset({53, 67, 68, 123, 137, 138, 1900, 5353, 5355})
 
+# VPN tunnels and NAT keepalives: fixed-interval by design, never C2 beacons.
+# WireGuard 51820, OpenVPN 1194, IKE/IPsec 500 + NAT-T 4500, Tailscale 41641, NTP 123.
+KEEPALIVE_PORTS = frozenset({51820, 1194, 500, 4500, 41641, 123})
+
+_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+_ULA_V6 = ipaddress.ip_network("fc00::/7")
+_LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+
 
 def cfg_get(config: dict, dotted: str, default: Any = None) -> Any:
     """Read a dotted key from a nested config dict, returning default if absent."""
@@ -73,7 +81,16 @@ class NetClassifier:
         self._cache: dict[str, tuple[str, bool, bool]] = {}
 
     def _classify(self, ip: str) -> tuple[str, bool, bool]:
-        """Return (zone, is_rfc1918, is_special) — special = multicast/broadcast/unspecified/loopback."""
+        """Return (zone, is_private, is_special).
+
+        zone:    "lan"             inside network.home_networks (IPv4 or IPv6 prefixes)
+                 "foreign_private" RFC1918 IPv4 outside the home networks
+                 "wan"             everything else (routable internet)
+        special: multicast, broadcast, unspecified, loopback, link-local (169.254/16,
+                 fe80::/10) and IPv6 unique-local fc00::/7 that is not a home network —
+                 local-scope traffic that never comes from the internet and is not an
+                 asset of its own.
+        """
         hit = self._cache.get(ip)
         if hit is not None:
             return hit
@@ -82,20 +99,33 @@ class NetClassifier:
         except ValueError:
             res = ("wan", False, True)
         else:
+            lan = any(addr.version == n.version and addr in n for n in self.home_networks)
+            if addr.version == 4:
+                link_local = addr in _LINK_LOCAL_V4
+                ula = False
+                priv = any(addr in n for n in _RFC1918)
+            else:
+                link_local = addr in _LINK_LOCAL_V6
+                ula = addr in _ULA_V6
+                priv = False
+                if addr.ipv4_mapped is not None:      # ::ffff:a.b.c.d → classify the IPv4 address
+                    res = self._classify(str(addr.ipv4_mapped))
+                    self._cache[ip] = res
+                    return res
             special = (
                 addr.is_multicast or addr.is_unspecified or addr.is_loopback
                 or ip == "255.255.255.255" or ip in self._broadcasts
-                or (addr.version == 6 and addr.is_link_local)
+                or link_local or (ula and not lan)
             )
-            lan = any(addr in n for n in self.home_networks)
-            priv = addr.version == 4 and any(addr in n for n in _RFC1918)
-            res = ("lan" if lan else "wan", priv, special)
+            zone = "lan" if lan else ("foreign_private" if priv else "wan")
+            res = (zone, priv, special)
         if len(self._cache) > 100_000:
             self._cache.clear()
         self._cache[ip] = res
         return res
 
     def zone(self, ip: Optional[str]) -> str:
+        """lan | foreign_private | wan (special addresses report the zone of their range)."""
         if not ip:
             return "wan"
         return self._classify(ip)[0]
@@ -104,7 +134,14 @@ class NetClassifier:
         return bool(ip) and self._classify(ip)[0] == "lan"
 
     def is_wan(self, ip: Optional[str]) -> bool:
-        """True for routable/external addresses (not LAN, not special)."""
+        """True for non-LAN, non-special addresses (routable internet *and* foreign-private)."""
+        if not ip:
+            return False
+        z, priv, special = self._classify(ip)
+        return z != "lan" and not special
+
+    def is_routable_wan(self, ip: Optional[str]) -> bool:
+        """True only for internet addresses: not LAN, not RFC1918, not link-local/ULA/multicast."""
         if not ip:
             return False
         z, priv, special = self._classify(ip)
@@ -113,14 +150,26 @@ class NetClassifier:
     def is_special(self, ip: Optional[str]) -> bool:
         return not ip or self._classify(ip)[2]
 
+    def is_local_scope(self, ip: Optional[str]) -> bool:
+        """LAN, foreign-private or special (link-local, ULA, multicast …): never 'the internet'."""
+        if not ip:
+            return False
+        z, priv, special = self._classify(ip)
+        return special or z != "wan"
+
     def is_foreign_private(self, ip: Optional[str]) -> bool:
         """RFC1918 address that is not inside any home network."""
         if not ip:
             return False
         z, priv, special = self._classify(ip)
-        return priv and z == "wan" and not special
+        return z == "foreign_private" and not special
 
     def direction(self, src: Optional[str], dst: Optional[str]) -> str:
+        """internal | outbound | inbound | external.
+
+        "inbound" means *from the internet*: only a routable WAN source counts. Traffic
+        from link-local / ULA / multicast / foreign-private sources to the LAN (or to a
+        multicast group) is local, hence "internal"."""
         s_lan = self.is_lan(src)
         d_lan = self.is_lan(dst) or self.is_special(dst)
         if s_lan and d_lan:
@@ -128,7 +177,7 @@ class NetClassifier:
         if s_lan:
             return "outbound"
         if d_lan:
-            return "inbound"
+            return "inbound" if self.is_routable_wan(src) else "internal"
         return "external"
 
 

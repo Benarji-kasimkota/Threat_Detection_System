@@ -18,6 +18,39 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# Shared hosting / CDN / file-sharing domains. Malware is often *hosted* on them (a
+# GitHub release, a Discord attachment, a Drive link), so URL feeds list them — but
+# blocking the whole domain would flag every home on the planet. Feed and intel
+# entries for these (or their subdomains) never become domain blocks. A domain in
+# the local blocklist file is the user's explicit choice and is still honoured.
+SHARED_HOSTING_DOMAINS = frozenset({
+    "github.com", "githubusercontent.com", "github.io", "githubassets.com", "gitlab.com", "bitbucket.org",
+    "discord.com", "discordapp.com", "discordapp.net", "discord.gg", "cdn.discordapp.com",
+    "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "drive.google.com",
+    "docs.google.com", "sites.google.com", "storage.googleapis.com", "firebasestorage.googleapis.com",
+    "dropbox.com", "dropboxusercontent.com", "onedrive.live.com", "1drv.ms", "live.com", "sharepoint.com",
+    "microsoft.com", "windows.net", "azureedge.net", "blob.core.windows.net",
+    "amazonaws.com", "cloudfront.net", "s3.amazonaws.com", "akamaihd.net", "akamaized.net",
+    "cloudflare.com", "pages.dev", "workers.dev", "r2.dev", "fastly.net", "herokuapp.com", "netlify.app",
+    "vercel.app", "web.app", "firebaseapp.com", "appspot.com", "azurewebsites.net",
+    "mediafire.com", "mega.nz", "wetransfer.com", "transfer.sh", "pastebin.com", "telegram.org", "t.me",
+    "apple.com", "icloud.com", "facebook.com", "fbcdn.net", "twitter.com", "x.com", "youtube.com",
+    "wordpress.com", "blogspot.com", "weebly.com", "wixsite.com", "000webhostapp.com", "ngrok.io",
+    "ngrok-free.app", "duckdns.org", "no-ip.com", "ddns.net",
+})
+
+
+def is_shared_hosting(domain: Optional[str]) -> bool:
+    """True if `domain` is (or is a subdomain of) a shared-hosting / CDN domain."""
+    if not domain:
+        return False
+    d = str(domain).strip().lower().rstrip(".")
+    labels = d.split(".")
+    for i in range(len(labels) - 1):
+        if ".".join(labels[i:]) in SHARED_HOSTING_DOMAINS:
+            return True
+    return False
+
 
 class Blocklist:
     def __init__(self) -> None:
@@ -64,11 +97,16 @@ class Blocklist:
             self._cache.clear()
         return True
 
-    def add_domain(self, domain: str) -> bool:
+    def add_domain(self, domain: str, allow_shared: bool = False) -> bool:
+        """Add a domain block. Shared-hosting / CDN domains are refused unless
+        allow_shared=True (used for the user's own blocklist file)."""
         d = domain.strip().lower().rstrip(".")
         if d.startswith("*."):
             d = d[2:]
         if not d or " " in d:
+            return False
+        if not allow_shared and is_shared_hosting(d):
+            logger.debug("Not blocking shared-hosting domain %s", d)
             return False
         with self._lock:
             if d in self._domains:
@@ -76,7 +114,7 @@ class Blocklist:
             self._domains.add(d)
         return True
 
-    def add_entry(self, line: str) -> bool:
+    def add_entry(self, line: str, allow_shared: bool = False) -> bool:
         """Add an IP, CIDR or domain from one text line."""
         line = line.strip()
         if not line:
@@ -87,7 +125,7 @@ class Blocklist:
             ipaddress.ip_address(line)
             return self.add_ip(line)
         except ValueError:
-            return self.add_domain(line)
+            return self.add_domain(line, allow_shared=allow_shared)
 
     def load_file(self, path: str) -> int:
         added = 0
@@ -95,7 +133,7 @@ class Blocklist:
             with open(path, encoding="utf-8") as fh:
                 for raw in fh:
                     line = raw.split("#", 1)[0].split(";", 1)[0].strip()
-                    if line and self.add_entry(line):
+                    if line and self.add_entry(line, allow_shared=True):
                         added += 1
         except FileNotFoundError:
             logger.warning("Blocklist not found at %s", path)

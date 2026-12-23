@@ -96,8 +96,6 @@ def test_incidents_survive_restart(tmp_path):
         st2.close()
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-3: incident correlation window is measured on wall-clock time, not on "
-                                       "alert (packet) time, so a PCAP replay of attacks hours apart becomes one incident")
 def test_engine_window_uses_alert_time(engine):
     t0 = time.time() - 7200
     for i in range(20):

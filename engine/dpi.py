@@ -7,6 +7,11 @@ DNS_TUNNELING      single query with a very long label (> dns_tunnel_query_lengt
 DATA_EXFILTRATION  outbound bytes from a LAN host to one internet host over a
                    window (`exfil_bytes_threshold` in `exfil_window` seconds),
                    strongly asymmetric (sent ≥ 5× received).
+                   Contributing signal (55, never alerts alone): one outbound packet
+                   larger than `exfil_size_threshold` bytes (default 5000) to a port
+                   that is not in `exfil_port_whitelist` (default 80, 443, 8080, 8443) —
+                   bulk data on an odd port. Jumbo / offloaded frames on web ports are
+                   normal and ignored.
 """
 
 from __future__ import annotations
@@ -89,6 +94,9 @@ class DPIEngine:
         self._exfil_window: float = float(cfg.get("exfil_window", 120))
         self._exfil_ratio: float = float(cfg.get("exfil_ratio", 5.0))
         self._exfil_allow = set(cfg.get("exfil_allowlist", []) or [])
+        self._exfil_size: int = int(cfg.get("exfil_size_threshold", 5000) or 0)
+        self._exfil_ports = {int(p) for p in (cfg.get("exfil_port_whitelist", [80, 443, 8080, 8443]) or [])}
+        self._max_keys = int(cfg.get("max_tracked_keys", 20000))
         self._lock = threading.Lock()
         self.reset()
 
@@ -109,6 +117,11 @@ class DPIEngine:
             src, dst = pkt.get("src_ip"), pkt.get("dst_ip")
             if dst in self._exfil_allow:
                 return sigs
+            dport = int(pkt.get("dst_port") or 0)
+            if self._exfil_size and size > self._exfil_size and dport and dport not in self._exfil_ports:
+                sigs.append(Signal("DATA_EXFILTRATION", 55, key=f"exfil:{src}:{dst}",
+                                   detail=f"{_fmt_bytes(size)} packet to port {dport} (not a web port)",
+                                   data={"pkt_size": size, "dst_port": dport}))
             with self._lock:
                 key = (src, dst)
                 bw = self._out.get(key)
@@ -129,7 +142,7 @@ class DPIEngine:
             with self._lock:
                 rw = self._in.get(key)
                 if rw is None:
-                    if len(self._in) > 50_000:
+                    if len(self._in) >= self._max_keys:
                         return sigs
                     rw = self._in[key] = _ByteWindow(self._exfil_window)
                 rw.add(ts, size)

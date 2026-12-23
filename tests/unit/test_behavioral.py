@@ -103,8 +103,6 @@ def test_brute_force_by_auth_failures_flagless(ba):
     assert "BRUTE_FORCE" in types(run(ba, pk, step=5.0))
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-1: auth_result on a PSH/ACK (data) packet is treated as a reply and "
-                                       "never counted; the simulator's own login packets use PA")
 def test_brute_force_by_auth_failures_on_data_packets(ba):
     pk = [P(ATT, NAS, 40000 + i, 22, "PA", size=150, auth_result="fail") for i in range(6)]
     assert "BRUTE_FORCE" in types(run(ba, pk, step=5.0))

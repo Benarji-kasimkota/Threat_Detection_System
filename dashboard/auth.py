@@ -13,8 +13,13 @@ When enabled:
   request came over https (or ``auth.cookie_secure: true``).
 * If ``auth.session_secret`` is missing or still the placeholder, a random
   per-process secret is generated and a warning is logged.
-* Failed logins are rate limited per client IP (``auth.max_failures`` per
-  ``auth.lockout_window_seconds``, default 5 per 60 s → HTTP 429).
+* Failed logins are rate limited per client (``auth.max_failures`` per
+  ``auth.lockout_window_seconds``, default 5 per 60 s → HTTP 429). IPv6 clients
+  are keyed by their /64. An attempt is counted *before* the password is
+  checked (``begin_attempt``), so concurrent guesses cannot all slip in, and a
+  global cap (``auth.global_max_failures``, default 30 per window) stops a
+  spray from many addresses. Password checks run on a dedicated 2-thread pool
+  so bcrypt can never starve the server's default thread pool.
 
 Exposing HomeGuard on your LAN: enable auth, set a password hash and a long
 random ``session_secret``, then set ``dashboard.host: 0.0.0.0`` (or the LAN IP)
@@ -29,7 +34,8 @@ import logging
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi import HTTPException, Request
@@ -49,6 +55,8 @@ class AuthManager:
         self.max_failures: int = max(1, int(cfg.get("max_failures", 5)))
         self.window: float = float(cfg.get("lockout_window_seconds", 60))
         self.max_sessions: int = int(cfg.get("max_sessions", 50))
+        self.global_max_failures: int = max(self.max_failures, int(cfg.get("global_max_failures", 30)))
+        self.max_tracked_clients: int = 10_000
         cs = cfg.get("cookie_secure", "auto")
         self.cookie_secure = cs if isinstance(cs, bool) else str(cs).lower()
         secret = str(cfg.get("session_secret") or "")
@@ -60,8 +68,10 @@ class AuthManager:
                                "secret (sessions end when HomeGuard restarts)")
         self._secret = secret
         self._sessions: dict[str, dict] = {}
-        self._failures: dict[str, deque] = {}
+        self._failures: "OrderedDict[str, deque]" = OrderedDict()
+        self._global: deque = deque()
         self._lock = threading.Lock()
+        self._pool: Optional[ThreadPoolExecutor] = None
         if self.enabled and not self.password_hash:
             logger.warning("auth.enabled is true but auth.password_hash is empty — nobody can log in. "
                            "Generate one with: python -m dashboard.auth")
@@ -135,33 +145,99 @@ class AuthManager:
             logger.error("Password check failed: %s", exc)
             return False
 
+    @property
+    def executor(self) -> ThreadPoolExecutor:
+        """Small dedicated pool for password hashing (bcrypt is deliberately slow)."""
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="HGAuth")
+            return self._pool
+
+    def close(self) -> None:
+        with self._lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def client_key(client_ip: str) -> str:
+        """Rate-limit key: the IPv4 address, or the /64 of an IPv6 address (one home or host gets many)."""
+        try:
+            ip = ipaddress.ip_address(client_ip)
+        except ValueError:
+            return str(client_ip or "unknown")[:64]
+        if ip.version == 6:
+            if ip.ipv4_mapped:
+                return str(ip.ipv4_mapped)
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+        return str(ip)
+
+    def _trim(self, q: deque, now: float) -> None:
+        while q and now - q[0] > self.window:
+            q.popleft()
+
+    def _wait_locked(self, key: str, now: float) -> float:
+        """Seconds until ``key`` may try again (caller holds the lock)."""
+        q = self._failures.get(key)
+        wait = 0.0
+        if q:
+            self._trim(q, now)
+            if len(q) >= self.max_failures:
+                wait = max(1.0, self.window - (now - q[0]))
+            elif not q:
+                self._failures.pop(key, None)
+        self._trim(self._global, now)
+        if len(self._global) >= self.global_max_failures:
+            wait = max(wait, 1.0, self.window - (now - self._global[0]))
+        return wait
+
     def locked_out(self, client_ip: str) -> float:
-        """Seconds until ``client_ip`` may try again (0 = not locked)."""
+        """Seconds until ``client_ip`` may try again (0 = not locked). Includes the global cap."""
+        with self._lock:
+            return self._wait_locked(self.client_key(client_ip), time.time())
+
+    def _push(self, key: str, now: float) -> int:
+        q = self._failures.get(key)
+        if q is None:
+            while len(self._failures) >= self.max_tracked_clients:  # evict the least recently seen client
+                self._failures.popitem(last=False)
+            q = self._failures[key] = deque()
+        else:
+            self._failures.move_to_end(key)
+        q.append(now)
+        self._trim(q, now)
+        self._global.append(now)
+        return len(q)
+
+    def begin_attempt(self, client_ip: str) -> tuple[float, int]:
+        """Atomically check the lockout and count this attempt as a failure *before* the password is checked.
+
+        Returns ``(wait, n)``: ``wait > 0`` means locked out (nothing was counted); otherwise ``n`` is the
+        number of failures in the window including this attempt. Call ``clear_failures`` when the password
+        turns out to be right.
+        """
         now = time.time()
         with self._lock:
-            q = self._failures.get(client_ip)
-            if not q:
-                return 0.0
-            while q and now - q[0] > self.window:
-                q.popleft()
-            if len(q) >= self.max_failures:
-                return max(1.0, self.window - (now - q[0]))
-            return 0.0
+            key = self.client_key(client_ip)
+            wait = self._wait_locked(key, now)
+            if wait:
+                return wait, len(self._failures.get(key) or ())
+            return 0.0, self._push(key, now)
 
     def record_failure(self, client_ip: str) -> int:
         now = time.time()
         with self._lock:
-            if len(self._failures) > 10_000:  # bound memory under a spray from many addresses
-                self._failures.clear()
-            q = self._failures.setdefault(client_ip, deque())
-            q.append(now)
-            while q and now - q[0] > self.window:
-                q.popleft()
-            return len(q)
+            return self._push(self.client_key(client_ip), now)
 
     def clear_failures(self, client_ip: str) -> None:
         with self._lock:
-            self._failures.pop(client_ip, None)
+            key = self.client_key(client_ip)
+            q = self._failures.pop(key, None)
+            if q:  # a correct password: its provisional global entry is not a failure either
+                try:
+                    self._global.remove(q[-1])
+                except ValueError:
+                    pass
 
     def cookie_kwargs(self, request: Request) -> dict:
         if isinstance(self.cookie_secure, bool):

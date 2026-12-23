@@ -10,6 +10,8 @@ env/
 
 # Runtime / generated files
 logs.db
+logs.db-*
+logs-sim.db*
 homeguard.log
 homeguard.log.*
 data/pcap_exports/

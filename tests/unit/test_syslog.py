@@ -45,10 +45,69 @@ def test_blank_input(line):
     assert parse_syslog_line(line, src_ip=R) is None
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-4: a datagram of only NUL bytes is not treated as blank; it becomes an "
-                                       "empty 'router: ' system event")
-def test_nul_only_datagram_is_blank():
+def test_nul_only_datagram_is_blank():  # BUG-4 regression
     assert parse_syslog_line("\x00\x00", src_ip=R) is None
+
+
+@pytest.mark.parametrize("line", ["<13>", "<13>httpd: ", "<13>Dec 23 10:00:00 host prog: \x00 \x00", " \x00\t"])
+def test_framing_without_message_is_dropped(line):
+    assert parse_syslog_line(line, src_ip=R) is None
+
+
+@pytest.mark.parametrize("line", [
+    "<13>httpd: web " + "failed login " * 700,             # R-1 reviewer repro (was 88 s at 8 KB)
+    "<13>httpd: web " + "login failed 1.2.3.4 " * 400,
+    "<13>sshd: " + "Invalid user from " * 500,
+    "<13>miniupnpd: " + "AddPortMapping: ext port 1 to 1.1.1.1:1 protocol TCP for for " * 200,
+    "<13>miniupnpd: " + "DeletePortMapping: port " * 400,
+    "<13>hostapd: " + "STA aa:bb:cc:dd:ee:ff " * 400,
+    "<13>x: " + "dead:" * 2000,
+    "<14>1 " + "[" * 8000,
+])
+def test_worst_case_8kb_line_parses_fast(line):
+    import time
+    line = line[:8192]
+    t = time.perf_counter()
+    parse_syslog_line(line, src_ip=R)
+    assert time.perf_counter() - t < 0.05, f"{len(line)}-byte line took {time.perf_counter() - t:.3f} s"
+
+
+@pytest.mark.parametrize("line,ip,port,user", [
+    ("<38>Dec 23 10:00:05 nas sshd[1]: Invalid user a from 192.168.1.20 port 22 from 203.0.113.5 port 5555",
+     "203.0.113.5", 5555, "a from 192.168.1.20 port 22"),
+    ("<38>Dec 23 10:00:05 nas sshd[1]: Failed password for invalid user x from 10.0.0.1 port 1 from 203.0.113.6 "
+     "port 22 ssh2", "203.0.113.6", 22, None),
+    ("<38>Dec 23 10:00:05 OpenWrt dropbear[9]: Bad password attempt for 'r from 10.0.0.9:1' from 203.0.113.7:4000",
+     "203.0.113.7", 4000, None),
+    ("<36>Dec 23 10:00:05 OpenWrt luci: failed login for user 10.0.0.5 from 203.0.113.8", "203.0.113.8", None, None),
+])
+def test_username_cannot_redirect_attribution(line, ip, port, user):  # R-15 regression
+    ev = parse_syslog_line(line, src_ip=R)
+    assert ev["category"] == "auth" and ev["action"] == "login_failed"
+    assert ev["src_ip"] == ip and ev.get("src_port") == port
+    if user is not None:
+        assert ev["data"]["user"] == user
+
+
+def test_web_admin_lines_still_parse():
+    f = parse_syslog_line("<36>Dec 23 10:00:09 router httpd[77]: Web admin login failed for user admin from "
+                          "198.51.100.23", src_ip=R)
+    assert (f["action"], f["src_ip"], f["data"]["user"], f["data"]["service"]) == \
+        ("login_failed", "198.51.100.23", "admin", "web_admin")
+    ok = parse_syslog_line("<36>Dec 23 10:00:09 OpenWrt luci: login succeeded for root from 192.168.1.20", src_ip=R)
+    assert (ok["action"], ok["src_ip"]) == ("login_success", "192.168.1.20")
+
+
+def test_receiver_refuses_lan_bind_without_allowed_senders():
+    from agent.syslog_receiver import SyslogReceiver
+    rx = SyslogReceiver({"syslog": {"host": "0.0.0.0", "port": 0, "allowed_senders": []}}, engine=None)
+    assert rx.start() is False and "allowed_senders" in rx.error
+    assert rx.status()["listening"] is False
+    lo = SyslogReceiver({"syslog": {"host": "127.0.0.1", "port": 0}}, engine=None)
+    try:
+        assert lo.start() is True
+    finally:
+        lo.stop()
 
 
 def test_bytes_and_garbage_never_raise():

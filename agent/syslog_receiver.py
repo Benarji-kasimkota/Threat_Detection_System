@@ -19,11 +19,17 @@ It understands RFC 3164 and RFC 5424 framing and these programs:
 
 Anything else becomes a generic router event (category ``system``).
 UDP syslog is unauthenticated and spoofable: keep it on a trusted LAN, and use
-``syslog.allowed_senders`` to accept only your router.
+``syslog.allowed_senders`` to accept only your router. The receiver refuses to
+start on a non-loopback address while ``allowed_senders`` is empty.
+
+Every line is cut to ``MAX_LINE`` and its message to ``MAX_MESSAGE`` before any
+pattern runs, and no pattern chains lazy wildcards, so parsing cost is linear
+and bounded (worst case well under a millisecond per line).
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import socket
@@ -35,34 +41,48 @@ from typing import Callable, Optional
 logger = logging.getLogger(__name__)
 
 MAX_DATAGRAM = 8192
-MAX_MESSAGE = 600
+MAX_MESSAGE = 600   # the message part is cut to this before any detection regex runs (R-1)
+MAX_LINE = 1024     # a whole line (framing + message) is cut to this before framing is parsed
 
 _SEV = {0: "critical", 1: "critical", 2: "critical", 3: "high", 4: "medium", 5: "low", 6: "info", 7: "info"}
 _PRI = re.compile(r"^<(\d{1,3})>")
 _RFC5424 = re.compile(r"^1 (\S+) (\S+) (\S+) (\S+) (\S+) (?:-|\[.*?\])\s?(.*)$", re.S)
 _RFC3164 = re.compile(r"^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d\s+)?(?:(\S+)\s+)?([\w./-]+)(?:\[(\d+)\])?:\s?(.*)$", re.S)
 _TAG_ONLY = re.compile(r"^([\w./-]+)(?:\[(\d+)\])?:\s?(.*)$", re.S)
-_IP = r"(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:]+)"
+_IP = r"(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7})"
 _MAC = r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})"
 
 _DHCP = re.compile(r"\b(DHCPACK|DHCPRELEASE|DHCPDECLINE)(?:\([^)]*\))?\s+" + _IP + r"(?:\s+" + _MAC + r")?(?:\s+(\S+))?")
 _KV = re.compile(r"\b(IN|OUT|SRC|DST|PROTO|SPT|DPT|LEN|MAC)=(\S*)")
 _FW_DENY = re.compile(r"(?i)\b(drop|dropped|reject|rejected|deny|denied|block|blocked)\b")
 _FW_ALLOW = re.compile(r"(?i)\b(accept|accepted|allow|allowed)\b")
-_SSH_FAIL = re.compile(r"(?i)Failed (?:password|publickey|keyboard-interactive\S*) for (?:invalid user )?(\S+) from " + _IP + r"(?: port (\d+))?")
-_SSH_OK = re.compile(r"(?i)Accepted (?:password|publickey|keyboard-interactive\S*) for (\S+) from " + _IP + r"(?: port (\d+))?")
-_SSH_INVALID = re.compile(r"(?i)Invalid user (\S+) from " + _IP + r"(?: port (\d+))?")
-_DB_FAIL = re.compile(r"(?i)(?:Bad password attempt for|Bad PAM password attempt for|Login attempt for nonexistent user) '?([^'\s]*)'?.*? from " + _IP + r"(?::(\d+))?")
-_DB_FAIL2 = re.compile(r"(?i)Login attempt for nonexistent user from " + _IP + r"(?::(\d+))?")
-_DB_OK = re.compile(r"(?i)(?:Password|Pubkey) auth succeeded for '?([^'\s]*)'?.*? from " + _IP + r"(?::(\d+))?")
-_WEB_FAIL = re.compile(r"(?i)\b(?:failed|invalid|incorrect|wrong|bad)\b.*?\b(?:login|password|auth\w*)\b.*?" + _IP
-                       + r"|\b(?:login|auth\w*)\b.*?\b(?:fail\w*|invalid|incorrect|denied)\b.*?" + _IP)
-_WEB_OK = re.compile(r"(?i)\b(?:login|logged in|auth\w*)\b.*?\b(?:success\w*|accepted|ok)\b.*?" + _IP)
-_USER = re.compile(r"(?i)\buser(?:name)?[\s=:]+'?([\w.@-]+)'?")
-_HOSTAPD = re.compile(r"(?i)(?:STA\s+" + _MAC + r".*?\b(disassociated|associated|deauthenticated)\b"
+# Auth lines: a fixed prefix regex (no lazy wildcards) finds the line type; the attacker address is the
+# *last* "from IP [port N | :N]" in the message, so a username such as "a from 192.168.1.20 port 22" cannot
+# redirect attribution (R-15). The user name is the text between the prefix and that last "from".
+_SSH_FAIL = re.compile(r"(?i)\bFailed (?:password|publickey|keyboard-interactive\S*) for (?:invalid user )?")
+_SSH_OK = re.compile(r"(?i)\bAccepted (?:password|publickey|keyboard-interactive\S*) for ")
+_SSH_INVALID = re.compile(r"(?i)\bInvalid user ")
+_DB_FAIL = re.compile(r"(?i)\b(?:Bad password attempt for|Bad PAM password attempt for|"
+                      r"Login attempt for nonexistent user)\b ?")
+_DB_OK = re.compile(r"(?i)\b(?:Password|Pubkey) auth succeeded for ")
+_FROM = re.compile(r"(?i)\bfrom \[?(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})\]?"
+                   r"(?: port (\d{1,5})|:(\d{1,5}))?")
+# Web admin: plain keyword checks plus one address search (R-1: no chained ``.*?``).
+_WORDS = re.compile(r"[a-z]+")
+_IPV4_ANY = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_IPV6_ANY = re.compile(r"(?i)(?<![0-9a-f:])((?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4})(?![0-9a-f:])")
+_WEB_LOGIN_WORDS = ("login", "logon", "signin", "password", "passwd")
+_WEB_FAIL_WORDS = ("failed", "failure", "fail", "invalid", "incorrect", "wrong", "bad", "denied")
+_WEB_OK_WORDS = ("success", "successful", "successfully", "succeeded", "accepted", "ok")
+_USER = re.compile(r"(?i)\buser(?:name)?[\s=:]+'?([\w.@-]{1,64})'?")
+_HOSTAPD = re.compile(r"(?i)(?:STA\s+" + _MAC + r"[^\n]{0,80}?\b(disassociated|associated|deauthenticated)\b"
                       r"|\b(AP-STA-CONNECTED|AP-STA-DISCONNECTED)\s+" + _MAC + r")")
-_UPNP_ADD = re.compile(r"(?i)AddPortMapping:?\s.*?ext(?:ernal)? port (\d+) to " + _IP + r":(\d+) protocol (\w+)(?:.*?for:?\s*(.*?)\s+leaseduration=(\d+))?")
-_UPNP_DEL = re.compile(r"(?i)DeletePortMapping:?\s.*?(?:ext(?:ernal)? port|port) (\d+)(?:.*?protocol (\w+))?")
+_UPNP_ADD = re.compile(r"(?i)AddPortMapping:?\s[^\n]{0,120}?ext(?:ernal)? port (\d+) to "
+                       r"(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]{2,39}):(\d+) protocol (\w+)")
+_UPNP_LEASE = re.compile(r"(?i)\bleaseduration=(\d+)")
+_UPNP_DEL = re.compile(r"(?i)DeletePortMapping:?\s")
+_UPNP_DEL_PORT = re.compile(r"(?i)\b(?:ext(?:ernal)? )?port (\d+)")
+_UPNP_PROTO = re.compile(r"(?i)\bprotocol (\w+)")
 _WEB_PROGS = ("luci", "uhttpd", "httpd", "lighttpd", "nginx", "webui", "web", "admin", "mini_httpd", "boa", "goahead")
 
 
@@ -71,6 +91,44 @@ def _int(v) -> Optional[int]:
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+def _valid_ip(s: Optional[str]) -> Optional[str]:
+    if not s:
+        return None
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return None
+
+
+def _last_from(msg: str) -> tuple[Optional[str], Optional[int], int]:
+    """(ip, port, start index) of the last valid ``from IP [port N|:N]`` in ``msg``; (None, None, -1) if none."""
+    best: tuple[Optional[str], Optional[int], int] = (None, None, -1)
+    for m in _FROM.finditer(msg):
+        ip = _valid_ip(m.group(1))
+        if ip:
+            best = (ip, _int(m.group(2) or m.group(3)), m.start())
+    return best
+
+
+def _last_ip(msg: str) -> Optional[str]:
+    """The address after the last "from", else the last valid IPv4/IPv6 address anywhere in ``msg``."""
+    ip, _port, _ = _last_from(msg)
+    if ip:
+        return ip
+    found = None
+    for rx in (_IPV4_ANY, _IPV6_ANY):
+        for m in rx.finditer(msg):
+            v = _valid_ip(m.group(1))
+            if v and (found is None or m.start() > found[0]):
+                found = (m.start(), v)
+    return found[1] if found else None
+
+
+def _clean_user(u: str) -> str:
+    u = u.strip().strip("'\"").strip()
+    return u[:64]
 
 
 def split_syslog(line: str) -> dict:
@@ -123,11 +181,13 @@ def parse_syslog_line(line: str, src_ip: Optional[str] = None, gateway: Optional
         return None
     if isinstance(line, bytes):
         line = line.decode("utf-8", errors="replace")
-    raw = line.strip()
+    raw = line.replace("\x00", "").strip()[:MAX_LINE]  # BUG-4: NUL-only input is blank; R-1: bound the work
     if not raw:
         return None
     parts = split_syslog(raw)
-    msg = parts["message"].strip()
+    msg = parts["message"].strip()[:MAX_MESSAGE]
+    if not msg:  # framing with no message ("<13>", "httpd: ") carries nothing worth storing
+        return None
     prog = (parts.get("program") or "").lower()
     ev = _base(src_ip, parts, raw)
     router = src_ip or gateway
@@ -165,25 +225,27 @@ def parse_syslog_line(line: str, src_ip: Optional[str] = None, gateway: Optional
     # -- SSH (OpenSSH / dropbear)
     for rx, ok in ((_SSH_FAIL, False), (_SSH_INVALID, False), (_DB_FAIL, False), (_SSH_OK, True), (_DB_OK, True)):
         m = rx.search(msg)
-        if m:
-            user, ip, port = m.groups()
-            return _auth(ev, ok, ip, router, user, "ssh", _int(port), msg)
-    m = _DB_FAIL2.search(msg)
-    if m:
-        return _auth(ev, False, m.group(1), router, "", "ssh", _int(m.group(2)), msg)
+        if not m:
+            continue
+        ip, port, at = _last_from(msg[m.end() - 1:])  # "from" must come after the prefix
+        if not ip:
+            continue
+        user = _clean_user(msg[m.end():m.end() - 1 + at]) if at > 0 else ""
+        return _auth(ev, ok, ip, router, user, "ssh", port, msg)
 
-    # -- web admin logins
+    # -- web admin logins (keyword checks + one address search)
     web = any(p in prog for p in _WEB_PROGS) or re.search(r"(?i)\b(web|http|luci|admin|gui)\b", msg)
     if web:
-        m = _WEB_FAIL.search(msg)
-        if m:
-            ip = m.group(1) or m.group(2)
-            um = _USER.search(msg)
-            return _auth(ev, False, ip, router, um.group(1) if um else "", "web_admin", None, msg)
-        m = _WEB_OK.search(msg)
-        if m:
-            um = _USER.search(msg)
-            return _auth(ev, True, m.group(1), router, um.group(1) if um else "", "web_admin", None, msg)
+        words = set(_WORDS.findall(msg.lower()))
+        login = any(w in words for w in _WEB_LOGIN_WORDS) or "logged" in words or \
+            any(w.startswith("auth") for w in words)
+        failed = any(w in words for w in _WEB_FAIL_WORDS) or any(w.startswith("fail") for w in words)
+        okay = any(w in words for w in _WEB_OK_WORDS) or ("logged" in words and "in" in words)
+        if login and (failed or okay):
+            ip = _last_ip(msg)
+            if ip:
+                um = _USER.search(msg)
+                return _auth(ev, not failed, ip, router, um.group(1) if um else "", "web_admin", None, msg)
 
     # -- Wi-Fi (hostapd)
     m = _HOSTAPD.search(msg)
@@ -198,24 +260,38 @@ def parse_syslog_line(line: str, src_ip: Optional[str] = None, gateway: Optional
 
     # -- UPnP (miniupnpd)
     m = _UPNP_ADD.search(msg)
-    if m:
-        ext, internal_ip, int_port, proto, desc, lease = m.groups()
+    if m and _valid_ip(m.group(2)):
+        ext, internal_ip, int_port, proto = m.groups()
+        internal_ip = _valid_ip(internal_ip)
+        rest = msg[m.end():]
+        desc = ""
+        lm = _UPNP_LEASE.search(rest)
+        fi = rest.find("for")
+        if fi >= 0:
+            end = lm.start() if lm and lm.start() > fi else len(rest)
+            desc = rest[fi + 3:end].lstrip(":").strip()
+        lease = lm.group(1) if lm else None
         ev.update(category="nat", action="upnp_add", src_ip=internal_ip, dst_ip=router, dst_port=_int(ext),
                   protocol=proto.upper(), severity="medium",
                   message=f"UPnP port mapping: internet {proto.upper()} {ext} → {internal_ip}:{int_port}"
-                          + (f" ({desc.strip()})" if desc and desc.strip() else ""))
+                          + (f" ({desc[:120]})" if desc else ""))
         ev["tags"].append("upnp")
         ev["data"].update(external_port=_int(ext), internal_ip=internal_ip, internal_port=_int(int_port),
-                          protocol=proto.upper(), description=(desc or "").strip()[:120], lease=_int(lease))
+                          protocol=proto.upper(), description=desc[:120], lease=_int(lease))
         return ev
     m = _UPNP_DEL.search(msg)
     if m:
-        ext, proto = m.groups()
-        ev.update(category="nat", action="upnp_delete", src_ip=router, dst_port=_int(ext),
-                  protocol=(proto or "").upper() or None, message=f"UPnP port mapping removed: port {ext}")
-        ev["tags"].append("upnp")
-        ev["data"].update(external_port=_int(ext))
-        return ev
+        rest = msg[m.end():]
+        pm = _UPNP_DEL_PORT.search(rest)
+        if pm:
+            ext = pm.group(1)
+            prm = _UPNP_PROTO.search(rest, pm.end())
+            proto = prm.group(1) if prm else None
+            ev.update(category="nat", action="upnp_delete", src_ip=router, dst_port=_int(ext),
+                      protocol=(proto or "").upper() or None, message=f"UPnP port mapping removed: port {ext}")
+            ev["tags"].append("upnp")
+            ev["data"].update(external_port=_int(ext))
+            return ev
 
     # -- anything else: generic router event
     sev = parts["severity"]
@@ -255,7 +331,21 @@ class SyslogReceiver:
         self.received = self.ingested = self.dropped = self.rejected = 0
         self.error: Optional[str] = None
 
+    def _loopback_bind(self) -> bool:
+        if self.host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(self.host).is_loopback
+        except ValueError:
+            return False
+
     def start(self) -> bool:
+        if not self._loopback_bind() and not self.allowed:
+            # UDP syslog is unauthenticated and trivially spoofed: on a LAN bind, insist on a sender allow-list.
+            self.error = (f"refusing to listen on {self.host}:{self.port} with syslog.allowed_senders empty — "
+                          f"list your router's address (e.g. [\"192.168.1.1\"]) to receive syslog on the LAN")
+            logger.error("Syslog receiver disabled: %s", self.error)
+            return False
         family = socket.AF_INET6 if ":" in self.host else socket.AF_INET
         try:
             s = socket.socket(family, socket.SOCK_DGRAM)

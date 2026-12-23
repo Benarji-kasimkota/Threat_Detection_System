@@ -203,22 +203,24 @@ def c2_beacon() -> Scenario:
         return T.tcp_session(T.LAPTOP.ip, T.C2_COMMODITY, 443, r, up=[r.randint(200, 240)],
                              down=[r.randint(160, 190)], app="tls")
 
+    # HTTPS (443) beacons need 12 regular intervals before they count (cloud apps poll
+    # on 443 too), so the implant checks in 14 times before the operator's task.
     def s2(r):
-        for _ in range(7):
+        for _ in range(14):
             for p in beacon(r):
                 yield p
-            yield Wait(3.5 * r.uniform(0.97, 1.03), min_real=0.6)
+            yield Wait(2.5 * r.uniform(0.97, 1.03), min_real=0.6)
 
     def s3(r):
         items = T.tcp_session(T.LAPTOP.ip, T.C2_COMMODITY, 443, r, up=[1460] * 30, down=[1460] * 20, app="tls")
-        yield from _paced(items, 3)
-        yield Wait(max(0.1, 3.5 * r.uniform(0.97, 1.03) - 3), min_real=0.6)
+        yield from _paced(items, 2)
+        yield Wait(max(0.1, 2.5 * r.uniform(0.97, 1.03) - 2), min_real=0.6)
 
     def s4(r):
         for _ in range(2):
             for p in beacon(r):
                 yield p
-            yield Wait(3.5 * r.uniform(0.97, 1.03), min_real=0.6)
+            yield Wait(2.5 * r.uniform(0.97, 1.03), min_real=0.6)
 
     return Scenario(
         "c2_beacon", "Malware command-and-control",
@@ -227,9 +229,9 @@ def c2_beacon() -> Scenario:
         ["BLOCKLIST_DOMAIN_MATCH", "BLOCKLIST_IP_MATCH", "C2_BEACONING"],
         [Stage("Malicious attachment opened", "DNS lookup of invoice-update.evil-c2.example, then the payload "
                                               f"download from staging server {T.PAYLOAD_HOST}.", 4, s1),
-         Stage("Implant beacons home", "Small HTTPS check-ins every 3.5 s with ~3% jitter.", 25, s2),
-         Stage("Operator sends a task", "A larger exchange: commands down, results up.", 3.5, s3),
-         Stage("Beaconing continues", "The implant goes back to its heartbeat.", 7, s4)])
+         Stage("Implant beacons home", "Small HTTPS check-ins every 2.5 s with ~3% jitter.", 35, s2),
+         Stage("Operator sends a task", "A larger exchange: commands down, results up.", 2.5, s3),
+         Stage("Beaconing continues", "The implant goes back to its heartbeat.", 5, s4)])
 
 
 def dns_tunnel() -> Scenario:
@@ -558,11 +560,12 @@ def apt_kill_chain() -> Scenario:
         yield from _paced(items, 4)
 
     def s4(r):
-        for _ in range(8):
+        # 14 check-ins: HTTPS beacons need 12 regular intervals before they count
+        for _ in range(14):
             for p in T.tcp_session(T.NAS.ip, T.C2_APT, 443, r, up=[r.randint(180, 220)], down=[r.randint(140, 170)],
                                    app="tls"):
                 yield p
-            yield Wait(2.2 * r.uniform(0.97, 1.03), min_real=0.6)
+            yield Wait(1.5 * r.uniform(0.97, 1.03), min_real=0.6)
 
     def s5(r):
         sp = T.ephemeral(r)
@@ -582,7 +585,7 @@ def apt_kill_chain() -> Scenario:
         [Stage("Reconnaissance", f"{T.APT_OPERATOR} SYN-scans 40 ports on home-nas.", 10, s1),
          Stage("Credential access", "30 SSH password guesses against the NAS.", 16, s2),
          Stage("Initial access", "The 31st password works: an interactive SSH session starts.", 4, s3),
-         Stage("Command & control", f"The NAS beacons to {T.C2_APT} every 2.2 s.", 17.6, s4),
+         Stage("Command & control", f"The NAS beacons to {T.C2_APT} every 1.5 s.", 21, s4),
          Stage("Exfiltration", f"~40 MB uploaded to {T.C2_APT} over HTTPS.", 15, s5)])
 
 

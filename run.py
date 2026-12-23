@@ -6,6 +6,7 @@ HomeGuard SOC launcher.
   python run.py --scenario apt_kill_chain    # demo, and launch a multi-stage attack ~5 s after start
   python run.py --live --iface eth0          # monitor real traffic (needs root or CAP_NET_RAW)
   python run.py --port 9000 --db /tmp/hg.db  # other port / database
+                                             # (default: logs-sim.db for the demo, logs.db for --live)
   python run.py --list-scenarios
 
 Open the printed URL in a browser. Ctrl+C stops everything.
@@ -51,7 +52,7 @@ def parse_args(argv=None):
     ap.add_argument("--iface", help="capture interface for --live (e.g. eth0, wlan0, en0)")
     ap.add_argument("--host", help="bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, help="port (default 8000)")
-    ap.add_argument("--db", help="SQLite database path (default logs.db)")
+    ap.add_argument("--db", help="SQLite database path (default: logs.db for --live, logs-sim.db for the demo)")
     ap.add_argument("--scenario", help="simulate mode: run this attack scenario after the baseline warms up")
     ap.add_argument("--speed", type=float, default=1.0, help="scenario speed multiplier (0.25–50, default 1)")
     ap.add_argument("--delay", type=float, default=5.0, help="seconds before --scenario starts (default 5)")
@@ -82,6 +83,9 @@ def build_config(args) -> dict:
         cfg["dashboard"]["port"] = args.port
     if args.db:
         cfg["database"]["path"] = args.db
+        cfg["database"]["_explicit"] = True
+    if args.insecure_no_auth:
+        cfg["dashboard"]["insecure_no_auth"] = True
     if args.rate:
         cfg["simulation"]["baseline_rate"] = args.rate
     if args.no_baseline:
@@ -94,6 +98,8 @@ def build_config(args) -> dict:
         cfg["simulation"]["autorun_scenario"] = args.scenario
         cfg["simulation"]["autorun_speed"] = max(0.25, min(float(args.speed), 50.0))
         cfg["simulation"]["autorun_delay_seconds"] = max(0.0, float(args.delay))
+    from dashboard.server import resolve_db_path
+    resolve_db_path(cfg)  # simulate → logs-sim.db, live → logs.db (unless --db / a custom database.path)
     return cfg
 
 
@@ -120,7 +126,7 @@ def main(argv=None) -> int:
             return 2
         if args.scenario not in SCENARIOS:
             print(f"warning: '{args.scenario}' is not a known scenario id ({', '.join(SCENARIOS)})", file=sys.stderr)
-    if not _is_loopback(host) and not auth_on and not args.insecure_no_auth:
+    if not _is_loopback(host) and not auth_on and not cfg["dashboard"].get("insecure_no_auth"):
         print(f"Refusing to listen on {host} with dashboard auth disabled: anyone on your network could control "
               f"HomeGuard.\nEnable auth in config.yaml (python -m dashboard.auth prints a password hash), or pass "
               f"--insecure-no-auth if you really mean it.", file=sys.stderr)

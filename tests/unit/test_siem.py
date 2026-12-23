@@ -69,8 +69,6 @@ def test_query_language(seeded, q, expect):
     assert not ((set(ids.values()) - want) & got), f"{q!r}: unexpected {(set(ids.values()) - want) & got}"
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-2: negating an IP/port field drops events whose field is NULL "
-                                       "(SQL NOT on NULL) — '-ip:X' hides system events that involve no IP")
 def test_negated_ip_keeps_events_without_ips(seeded):
     engine, ids = seeded
     got, _ = _ids(engine, "-ip:192.168.1.20")

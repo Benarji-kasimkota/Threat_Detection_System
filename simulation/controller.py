@@ -100,8 +100,12 @@ class SimulationController:
             self._topology_epoch = epoch
         ts = clock_now or time.time()
         if hasattr(self.engine, "register_device"):
-            self.engine.register_device(T.ROUTER.ip, T.ROUTER.mac, T.ROUTER.name, "router", role="gateway",
-                                        trusted=True)
+            try:
+                self.engine.register_device(T.ROUTER.ip, T.ROUTER.mac, T.ROUTER.name, "router", role="gateway",
+                                            trusted=True, source="simulation")
+            except TypeError:   # an engine without the source parameter
+                self.engine.register_device(T.ROUTER.ip, T.ROUTER.mac, T.ROUTER.name, "router", role="gateway",
+                                            trusted=True)
         self.engine.ingest_event({"ts": ts, "source": "simulation", "category": "system", "action": "topology",
                                   "message": f"Virtual home network online: router {T.ROUTER.ip} + "
                                              f"{len(T.DEVICES)} devices (synthetic traffic only)",

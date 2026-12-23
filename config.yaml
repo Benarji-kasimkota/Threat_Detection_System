@@ -74,7 +74,8 @@ syslog:
   enabled: false              # Receive your router's remote syslog (DHCP, firewall, logins, Wi-Fi, UPnP)
   host: "127.0.0.1"           # Set to the LAN IP of this machine to receive from the router
   port: 5514                  # Unprivileged port; point the router's remote log at it
-  allowed_senders: []         # e.g. ["192.168.1.1"]; empty = accept from anyone who can reach the port
+  allowed_senders: []         # e.g. ["192.168.1.1"]; required when host is not loopback (the receiver
+                              #   refuses to start on a LAN address with an empty list)
   max_events_per_second: 200
 
 geoip:
@@ -104,6 +105,7 @@ notifications:
   desktop_min_severity: "HIGH"        # MEDIUM | HIGH | CRITICAL
   desktop_simulated: true             # Also pop up for simulated attacks
   notify_simulated: false             # Send email / webhooks for simulated attacks too
+  max_queue: 200                      # Notifications waiting for delivery; extra ones are dropped and counted
   # dashboard_url: "http://127.0.0.1:8000"   # Link used in emails
 
 email:
@@ -124,10 +126,12 @@ webhooks:
       url: "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK"      # Placeholder
       type: "slack"                   # slack | discord | teams | generic
       min_severity: "HIGH"
+      max_per_hour: 60                # Per-endpoint cap during alert storms
     - name: "discord"
       url: "https://discord.com/api/webhooks/YOUR/DISCORD/WEBHOOK"    # Placeholder
       type: "discord"
       min_severity: "MEDIUM"
+      max_per_hour: 60
 
 auth:
   # Dashboard login. Turn this on before exposing the dashboard beyond this computer.
@@ -138,12 +142,15 @@ auth:
   password_hash: ""                   # bcrypt or pbkdf2_sha256 hash, never the password itself
   session_secret: "change-this-to-a-random-secret-key"   # Placeholder: a random one is generated if left like this
   session_ttl_hours: 24
-  max_failures: 5                     # Failed logins per client IP …
+  max_failures: 5                     # Failed logins per client IP (IPv6: per /64) …
   lockout_window_seconds: 60          # … within this window → HTTP 429 until the window passes
+  global_max_failures: 30             # Failed logins from ALL clients per window before every login gets 429
   cookie_secure: "auto"               # auto = Secure flag when served over https; true / false to force
 
 database:
-  path: "logs.db"
+  path: "logs.db"                     # Live-mode database. Simulate mode uses logs-sim.db (or sim_path below)
+                                      #   so demo data never mixes with real monitoring data.
+  # sim_path: "logs-sim.db"
   max_log_age_days: 30
 
 pcap:
@@ -157,7 +164,9 @@ dashboard:
                               #   and add the name you browse to (e.g. "homeguard.local") to allowed_hosts.
   port: 8000
   allowed_hosts: []           # Extra Host names accepted (IP addresses and localhost always are). ["*"] = any
-  cors_origins: []            # Extra origins allowed to call the API cross-site (same-origin needs nothing)
+  cors_origins: []            # Extra origins allowed to call the API cross-site (same-origin needs nothing).
+                              #   Exact origins only, e.g. "http://192.168.1.5:3000"; "*" is refused.
+  insecure_no_auth: false     # true = allow a non-loopback host with auth disabled (not recommended)
   max_alerts_returned: 50
   live_traffic_window_seconds: 60
   ws_queue_size: 500          # Per-browser WebSocket backlog; the oldest messages drop when a client is slow

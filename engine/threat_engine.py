@@ -28,7 +28,7 @@ import numpy as np
 
 from engine import mitre
 from engine.behavioral import BehavioralAnalyzer, CountWindow
-from engine.blocklist import Blocklist
+from engine.blocklist import Blocklist, is_shared_hosting
 from engine.blocklist_updater import BlocklistUpdater
 from engine.device_tracker import ArpTablePoller, DeviceTracker
 from engine.dpi import DPIEngine
@@ -58,6 +58,10 @@ RISKY_UPNP_PORTS = {21, 22, 23, 2323, 135, 139, 445, 3389, 5900, 7547, 8291}
 _LOCAL_TYPES = {"NEW_DEVICE", "ROGUE_DEVICE", "UNEXPECTED_SUBNET", "ARP_SPOOFING", "UPNP_PORT_OPENED",
                 "ROUTER_BRUTE_FORCE"}
 _COMPROMISE_TYPES = {"C2_BEACONING", "DATA_EXFILTRATION", "IOT_BOTNET", "DNS_TUNNELING"}
+# Detections of a steady state (a periodic check-in keeps matching for hours): after the
+# first alert for a pair, repeats back off exponentially instead of every 60 s.
+_BACKOFF_TYPES = {"C2_BEACONING"}
+_INT64_MAX = 2 ** 63 - 1
 _PKT_FIELDS = ("timestamp", "src_ip", "dst_ip", "src_port", "dst_port", "protocol", "pkt_size", "dns_query",
                "tcp_flags", "src_mac", "dst_mac", "arp_op", "app", "auth_result", "sim", "threat_score",
                "threat_type", "direction", "action", "alert_id")
@@ -135,6 +139,11 @@ class ThreatEngine:
         self._router_bf_threshold = int(cfg_get(cfg, "behavioral.router_bruteforce_threshold", 5))
         self._router_bf_window = float(cfg_get(cfg, "behavioral.router_bruteforce_window", 300))
         self._recent_window = float(cfg_get(cfg, "dashboard.live_traffic_window_seconds", 60))
+        self._backoff_start = float(cfg_get(cfg, "alert_dedup.backoff_start_seconds", 900))
+        self._backoff_max = float(cfg_get(cfg, "alert_dedup.backoff_max_seconds", 86400))
+        self._max_packets = int(cfg_get(cfg, "storage.max_packets", 2_000_000) or 0)
+        self._max_events = int(cfg_get(cfg, "storage.max_events", 1_000_000) or 0)
+        self._max_alerts = int(cfg_get(cfg, "storage.max_alerts", 200_000) or 0)
 
         self.net = NetClassifier(cfg_get(cfg, "network.home_networks", None) or ["192.168.1.0/24"],
                                  cfg_get(cfg, "network.gateway", None))
@@ -174,16 +183,13 @@ class ThreatEngine:
         self._ml_training = False
 
         self._sim_active = False
+        self._learning_saved = False
         self._init_runtime_state()
 
-        # Restore persisted state (assets, leases, user blocks)
-        try:
-            blocked = self._storage.get_state("blocked_ips", []) or []
-            leases = self._storage.get_state("leases", []) or []
-            self._inventory.load(self._storage.load_assets(), leases, blocked)
-            self._blocked = set(blocked)
-        except Exception:  # noqa: BLE001
-            logger.exception("Could not restore persisted inventory")
+        # Restore persisted state (assets, leases, user blocks, learning, data mode)
+        self.data_mode_mismatch = False
+        self._restore_note = ""
+        self._restore_state()
         self._alerts_total = int(self._storage.scalar("SELECT COUNT(*) FROM alerts"))
         self._threats_today = int(self._storage.scalar(
             "SELECT COUNT(*) FROM alerts WHERE COALESCE(created_at, timestamp) >= ?", (_local_midnight(),)))
@@ -208,13 +214,53 @@ class ThreatEngine:
                    f"{', '.join(str(n) for n in self.net.home_networks)}, blocklist {self._blocklist.size} "
                    f"IPs/ranges + {len(self._blocklist.domains)} domains)",
                    data={"version": VERSION, "mode": self.mode, "learning_seconds": self._inventory.learning_remaining()})
+        if self.data_mode_mismatch:
+            self._emit("system", "system", "data_mode_mismatch", self._restore_note, severity="medium",
+                       data={"db": self._db_path, "stored_mode": "simulation", "mode": "live"})
         logger.info("ThreatEngine %s ready (alert ≥%.0f, high ≥%.0f, critical ≥%.0f, db=%s)", VERSION,
                     self._alert_threshold, self._high_severity, self._critical_severity, self._db_path)
+
+    def _restore_state(self) -> None:
+        """Load the persisted inventory. A live-mode engine never loads simulator data:
+        rows tagged source="simulation" are skipped, and on a DB whose recorded data mode
+        is "simulation" (written by an engine started with network.simulate) the whole
+        stored inventory (assets, leases, gateway MAC) is discarded — the inventory starts
+        clean and `data_mode_mismatch` is set."""
+        st = self._storage
+        live = not bool(cfg_get(self._cfg, "network.simulate", False))
+        try:
+            stored_mode = st.get_state("data_mode", None)
+            blocked = st.get_state("blocked_ips", []) or []
+            leases = st.get_state("leases", []) or []
+            rows = st.load_assets()
+            if live and stored_mode == "simulation":
+                self.data_mode_mismatch = True
+                n_rows = len(rows)
+                st.execute("DELETE FROM assets")
+                st.set_state("leases", [])
+                st.set_state("learning_done", False)
+                rows, leases = [], []
+                self._restore_note = (f"This database was last used by the simulator; its {n_rows} simulated "
+                                      f"devices, leases and gateway MAC were discarded and live inventory "
+                                      f"starts clean (alert history is kept)")
+                logger.warning("Live mode on a simulation database (%s): %s", self._db_path, self._restore_note)
+            res = self._inventory.load(rows, leases, blocked, skip_simulation=live)
+            if res["skipped"]:
+                logger.info("Live mode: skipped %d simulator-sourced assets/leases", res["skipped"])
+            self._blocked = set(blocked)
+            st.set_state("data_mode", "live" if live else "simulation")
+            # R-16: a populated DB whose learning period already ended does not learn again
+            if st.get_state("learning_done", False) and res["assets"] and self._inventory.learning:
+                self._inventory.end_learning(announce=False)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not restore persisted inventory")
 
     def _init_runtime_state(self) -> None:
         self._packet_count = 0
         self._last_packet_wall = 0.0
         self._dedup: dict[str, float] = {}
+        self._dedup_backoff: dict[str, float] = {}
+        self._max_pkt_ts = 0.0
         self._auth_fail: dict[tuple, CountWindow] = {}
         self._recent: deque = deque(maxlen=2000)
         self._recent_threats: deque = deque(maxlen=500)
@@ -236,13 +282,39 @@ class ThreatEngine:
     def end_learning(self) -> None:
         """End the inventory learning period now (used by the simulator)."""
         self._inventory.end_learning()
+        self._storage.set_state("learning_done", True)
+
+    def relearn(self, seconds: Optional[float] = None) -> dict:
+        """Start a new device-learning period (default inventory.learning_period_seconds).
+        Devices first seen during it are marked expected; existing assets keep their state."""
+        with self._lock:
+            period = self._inventory.restart_learning(seconds)
+            self._learning_saved = period <= 0
+        self._storage.set_state("learning_done", period <= 0)
+        self._emit("response", "inventory", "relearn",
+                   f"Device learning restarted for {period:.0f} s: new devices seen now are treated as expected",
+                   data={"seconds": period})
+        return {"learning": self._inventory.learning, "learning_remaining_s": round(self._inventory.learning_remaining(), 1)}
+
+    def set_asset_flag(self, ip: str, flag: str, value: bool = True) -> dict:
+        """Set/clear a user flag on an asset. Supported: "bridge" (a Wi-Fi extender / MAC-NAT
+        bridge that legitimately answers ARP for several IPs — skips the one-MAC-many-IPs rule)."""
+        ip = self._valid_ip(ip)
+        with self._lock:
+            asset = self._inventory.set_flag(ip, flag, bool(value))
+        self._emit("response", "inventory", "flag_changed",
+                   f"{self._inventory.label(ip)}: flag '{flag}' {'set' if value else 'cleared'}",
+                   src_ip=ip, data={"flag": flag, "value": bool(value)})
+        return asset
 
     def register_device(self, ip: str, mac: Optional[str] = None, hostname: str = "", device_type: str = "",
-                        role: Optional[str] = None, trusted: bool = False) -> Optional[dict]:
-        """Declare an expected device (like config known_devices)."""
+                        role: Optional[str] = None, trusted: bool = False, source: str = "api",
+                        bridge: bool = False) -> Optional[dict]:
+        """Declare an expected device (like config known_devices). The simulator passes
+        source="simulation" so live mode never loads its devices."""
         with self._lock:
             self._inventory.register(ip=ip, mac=mac, hostname=hostname, device_type=device_type,
-                                     role=role, trusted=trusted, source="api")
+                                     role=role, trusted=trusted, source=source or "api", bridge=bridge)
             return self._inventory.get(ip) if ip else None
 
     def _severity(self, score: float) -> str:
@@ -321,6 +393,8 @@ class ThreatEngine:
         with self._lock:
             self._packet_count += 1
             self._last_packet_wall = time.time()
+            if ts > self._max_pkt_ts:
+                self._max_pkt_ts = ts
             sigs: list[Signal] = []
 
             # -- user containment
@@ -333,7 +407,7 @@ class ThreatEngine:
 
             # -- blocklist IP / CIDR (external side only)
             for ip in (dst, src):
-                if ip and net.is_wan(ip):
+                if ip and net.is_routable_wan(ip):
                     entry = self._blocklist.match_ip(ip)
                     if entry:
                         inside = src if ip == dst else dst
@@ -357,7 +431,9 @@ class ThreatEngine:
                 if dport in SUSPICIOUS_PORTS and not net.is_special(dst):
                     sigs.append(Signal("SUSPICIOUS_PORT", 80, key=f"sp:{src}:{dst}:{dport}",
                                        detail=SUSPICIOUS_PORTS[dport]))
-                if direction == "inbound" and dport in RISKY_INBOUND and not net.is_foreign_private(src):
+                # "inbound" = from a routable internet address (never link-local / ULA /
+                # multicast / foreign-private sources, see NetClassifier.direction)
+                if direction == "inbound" and dport in RISKY_INBOUND:
                     sigs.append(Signal("RISKY_SERVICE_PORT", 82 if dport in (23, 2323) else 76,
                                        key=f"risky:{src}:{dst}", detail=f"{RISKY_INBOUND[dport]}, port {dport}"))
 
@@ -462,9 +538,14 @@ class ThreatEngine:
             return False
         key = f"{s.key or (str(ctx.get('src_ip')) + ':' + str(ctx.get('dst_ip')))}|{s.type}"
         last = self._dedup.get(key)
-        if last is not None and abs(ts - last) < self._dedup_cooldown:
+        cooldown = self._dedup_backoff.get(key, self._dedup_cooldown)
+        if last is not None and abs(ts - last) < cooldown:
             return True
         self._dedup[key] = ts
+        if s.type in _BACKOFF_TYPES:
+            # exponential back-off per pair: 60 s → 15 min → 1 h → 4 h → 16 h → 24 h
+            nxt = self._backoff_start if key not in self._dedup_backoff else cooldown * 4
+            self._dedup_backoff[key] = min(self._backoff_max, nxt)
         return False
 
     def _correlation_keys(self, ttype: str, src: Optional[str], dst: Optional[str], sig: Signal,
@@ -491,7 +572,7 @@ class ThreatEngine:
                 link = {f"owned:{gw}"}
         elif ttype == "BRUTE_FORCE_SUCCESS":
             attacker, comp = {src}, {dst}
-        elif net.is_wan(src) and not net.is_foreign_private(src):
+        elif net.is_routable_wan(src):
             attacker = {src}
         elif net.is_wan(dst):
             attacker = {src, dst}
@@ -528,7 +609,7 @@ class ThreatEngine:
                 by_type["ML_ANOMALY"] = max(by_type.get("ML_ANOMALY", 0.0), ml)
         signals = [{"type": t, "score": round(v, 1)} for t, v in sorted(by_type.items(), key=lambda kv: -kv[1])]
 
-        ext = dst if net.is_wan(dst) else (src if net.is_wan(src) else None)
+        ext = dst if net.is_routable_wan(dst) else (src if net.is_routable_wan(src) else None)
         geo = self._geoip.lookup(ext) if ext else {}
         inv = self._inventory
         d = mitre.describe(sig.type, {
@@ -559,7 +640,10 @@ class ThreatEngine:
         attacker, comp, link = self._correlation_keys(sig.type, src, dst, sig, ctx)
         primary = src if src in attacker else (next((k for k in sorted(attacker) if not k.startswith(("mac:", "owned:"))),
                                                     src))
-        inc, merged = self._incidents.on_alert(alert, attacker, comp, now=now, primary=primary, link=link)
+        # correlation runs on packet / event time (a replayed PCAP keeps its own timeline);
+        # created_at / updated_at stay wall clock (retention, sorting)
+        inc, merged = self._incidents.on_alert(alert, attacker, comp, now=now, primary=primary, link=link,
+                                               ts=ts)
         for m in merged:
             self._dispatch(self._incident_cb, m)
         alert["incident_id"] = inc["id"]
@@ -639,8 +723,10 @@ class ThreatEngine:
             if not ip or not self.net.is_lan(ip):
                 return
             if act in ("lease", "renew", "ack", "assign", "bound", "dhcpack"):
+                sim = "simulation" in (ev.get("tags") or []) or ev["source"] == "simulation"
                 lease, new_mac = self._inventory.handle_lease(
-                    ip, data.get("mac"), data.get("hostname") or "", ts, float(data.get("lease_seconds") or 86400))
+                    ip, data.get("mac"), data.get("hostname") or "", ts, float(data.get("lease_seconds") or 86400),
+                    source="simulation" if sim else "")
                 self._storage.set_state("leases", self._inventory.lease_list())
                 if new_mac and not self._inventory.learning:
                     a = self._inventory.get(ip) or {}
@@ -722,6 +808,9 @@ class ThreatEngine:
     # Threat intel / blocklist callbacks
     # ==================================================================
     def _on_intel_verdict(self, indicator: str, kind: str, verdict) -> None:
+        if kind != "ip" and is_shared_hosting(indicator):
+            logger.info("Intel verdict for shared-hosting domain %s ignored (allowlisted)", indicator)
+            return
         with self._lock:
             if kind == "ip":
                 self._blocklist.add_ip(indicator)
@@ -803,23 +892,27 @@ class ThreatEngine:
                 self._roll_day()
                 if tick % 5 == 0:
                     with self._lock:
-                        for sec in [s for s in self._buckets if s < now - 3700]:
-                            del self._buckets[sec]
-                        stale = now - self._dedup_cooldown * 10
-                        for k in [k for k, t in self._dedup.items() if t < stale and t <= now]:
-                            del self._dedup[k]
-                        for k in [k for k, w in self._auth_fail.items() if now - w.last > self._router_bf_window * 2]:
-                            del self._auth_fail[k]
+                        self._clean_dedup(now)
                 if tick % 10 == 0:
                     self._behavioral_engine.cleanup(now)
                     self._dpi.cleanup(now)
-                    self._inventory.evict()
-                    self._storage.save_assets(self._inventory.dirty_snapshot())
+                    with self._lock:
+                        self._inventory.evict()
+                        snapshot = self._inventory.dirty_snapshot()
+                        gone = self._inventory.take_evicted()
+                    self._storage.save_assets(snapshot)
+                    self._storage.delete_assets(gone)
+                    self._incidents.evict(now)
                 learned = self._inventory.poll_learning_end()
                 if learned is not None:
                     self._emit("system", "inventory", "learning_complete",
                                f"Device learning period finished: {learned} LAN devices marked as expected. "
                                f"New devices will now raise alerts.", data={"learned": learned})
+                if not self._learning_saved and not self._inventory.learning:
+                    self._learning_saved = True
+                    self._storage.set_state("learning_done", True)
+                if tick % 60 == 0:
+                    self._enforce_storage_caps()
                 n = len(self._ml_buf)
                 if not self._model_trained and n >= 500:
                     self._train_model()
@@ -837,7 +930,35 @@ class ThreatEngine:
             except Exception:  # noqa: BLE001
                 logger.exception("Maintenance tick failed")
 
+    def _clean_dedup(self, now: float) -> None:
+        # dedup times are packet times: measure staleness against the newest packet seen
+        # (an imported capture of old traffic keeps its dedup state), never beyond wall + 60 s
+        ref = min(self._max_pkt_ts or now, now + 60)
+        self._clean_dedup_at(ref, now)
+
+    def _clean_dedup_at(self, ref: float, now: float) -> None:
+        stale = ref - self._dedup_cooldown * 10
+        bo = self._dedup_backoff
+        for k in [k for k, t in self._dedup.items() if t < stale and (k not in bo or t < ref - bo[k])]:
+            del self._dedup[k]
+            bo.pop(k, None)
+        for k in [k for k in bo if k not in self._dedup]:
+            del bo[k]
+        for k in [k for k, w in self._auth_fail.items() if now - w.last > self._router_bf_window * 2]:
+            del self._auth_fail[k]
+        for sec in [s for s in self._buckets if s < now - 3700]:
+            del self._buckets[sec]
+
+    def _enforce_storage_caps(self) -> dict:
+        """storage.max_packets / max_events / max_alerts (0 = unlimited): drop the oldest rows."""
+        res = self._storage.enforce_caps({"packets": self._max_packets, "events": self._max_events,
+                                          "alerts": self._max_alerts})
+        if any(res.values()):
+            logger.info("Storage cap: removed oldest rows %s", res)
+        return res
+
     def purge_old_records(self, max_age_days: Optional[float] = None) -> dict:
+        """Retention purge by wall-clock insertion time (not packet time), in chunks."""
         return self._storage.purge(self._max_log_age_days if max_age_days is None else max_age_days)
 
     # ==================================================================
@@ -860,8 +981,7 @@ class ThreatEngine:
             p60, b60, _ = self._bucket_sum(int(self._recent_window))
             p10, b10, _ = self._bucket_sum(10)
             inc = self._incidents.open_counts()
-            assets = self._inventory.table()
-            unexpected = len(self._inventory.unexpected_assets())
+            counts = self._inventory.counts()
             return {
                 "total_packets": self._packet_count,
                 "threats_today": self._threats_today,
@@ -871,9 +991,12 @@ class ThreatEngine:
                 "bps": round(b10 * 8 / 10.0, 1),
                 "avg_pkt_size": round(b60 / p60, 1) if p60 else 0,
                 "open_incidents": inc["total"],
-                "assets_total": len(assets),
-                "assets_lan": sum(1 for a in assets if a["zone"] == "lan"),
-                "assets_unexpected": unexpected,
+                "assets_total": counts["total"],
+                "assets_lan": counts["lan"],
+                "assets_wan": counts["wan"],
+                "assets_foreign_private": counts["foreign_private"],
+                "assets_unexpected": counts["unexpected"],
+                "data_mode_mismatch": self.data_mode_mismatch,
                 "blocked_ips": len(self._blocked),
                 "scanning_active": (time.time() - self._last_packet_wall) < 15,
                 "mode": self.mode,
@@ -1045,7 +1168,13 @@ class ThreatEngine:
         return [self._alert_row(r) for r in rows]
 
     def get_alert(self, alert_id: int) -> Optional[dict]:
-        rows = self._storage.query("SELECT * FROM alerts WHERE id=?", (int(alert_id),))
+        try:
+            alert_id = int(alert_id)
+        except (TypeError, ValueError):
+            return None
+        if not 0 <= alert_id <= _INT64_MAX:
+            return None
+        rows = self._storage.query("SELECT * FROM alerts WHERE id=?", (alert_id,))
         return self._alert_row(rows[0]) if rows else None
 
     def get_alerts_in_range(self, from_ts: float, to_ts: float, limit: int = 500) -> list[dict]:
@@ -1067,9 +1196,11 @@ class ThreatEngine:
     # ==================================================================
     # IP table
     # ==================================================================
-    def get_ip_table(self) -> list[dict]:
+    def get_ip_table(self, limit: Optional[int] = None) -> list[dict]:
+        """The IP table. limit=N: every LAN / foreign-private asset plus the top N WAN assets
+        by risk then bytes (use for frequent pushes, e.g. the WS `ips` topic)."""
         with self._lock:
-            return self._inventory.table()
+            return self._inventory.table(limit)
 
     def get_devices(self) -> list[dict]:
         return self.get_ip_table()
@@ -1291,6 +1422,7 @@ class ThreatEngine:
         self._maint.join(timeout=5)
         try:
             self._storage.save_assets(self._inventory.dirty_snapshot())
+            self._storage.delete_assets(self._inventory.take_evicted())
         except Exception:  # noqa: BLE001
             logger.debug("asset save on shutdown failed", exc_info=True)
         self._storage.flush(5)
